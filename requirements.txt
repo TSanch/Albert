@@ -10,3 +10,6 @@ xlrd>=2.0.2
 odfpy>=1.4.1
 python-pptx>=1.0.2
 matplotlib>=3.11.2
+requests>=2.32
+keyring>=25.7.0
+pywin32>=312; sys_platform == "win32"
