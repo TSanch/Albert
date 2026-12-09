@@ -1,0 +1,7 @@
+streamlit>=1.68.0
+openai>=3.66.0
+numpy>=2.5.5
+ddgs>=9.16.1
+python-docx>=1.2.0
+pymupdf>=2.2
+trafilatura>=2.4.0
