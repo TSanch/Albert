@@ -3,15 +3,18 @@ Albert Chat v2 — interface locale pour les modèles d'Albert API (DINUM / Etal
 
 Fonctions :
 - choix automatique du modèle (ou manuel) ;
+- styles de réponse (concis, détaillé, formel, pédagogique, styles personnels) ;
 - conversations, images et documents enregistrés sur ton PC (SQLite) ;
-- mémoire : profil + consignes permanentes, « souviens-toi que… » ;
+- mémoire : profil + consignes permanentes, mémoire automatique, « souviens-toi / oublie que… » ;
 - projets : consignes et base de documents interrogée automatiquement ;
 - recherche web optionnelle (DuckDuckGo) avec sources ;
+- recherche approfondie : plan, recherches multiples, notes par page, rapport sourcé ;
 - recherche dans les anciennes conversations ;
-- régénérer / modifier le dernier message, copier une réponse ;
+- modifier n'importe quel message, régénérer n'importe quelle réponse (versions gardées, flèches ‹ ›), copier ;
 - raisonnement du modèle affiché quand il est disponible ;
 - dictée vocale ;
-- export Markdown et Word.
+- export Markdown et Word ;
+- aperçu à côté du chat : pages HTML, images SVG, schémas Mermaid.
 
 Lancement :  streamlit run albert_chat.py
 Clé API   :  variable d'environnement ALBERT_API_KEY
@@ -20,6 +23,7 @@ Clé API   :  variable d'environnement ALBERT_API_KEY
 import base64
 import datetime as dt
 import hashlib
+import html as html_lib
 import io
 import json
 import os
@@ -64,10 +68,14 @@ CARS_PAR_TOKEN = 3              # estimation prudente pour du français
 TOKENS_PAR_IMAGE = 1500
 
 MOTS_OCR = re.compile(r"transcri|ocr|num[ée]ris|retape|extrai[st]? le texte|recopie", re.I)
-MOTS_MEMOIRE = re.compile(r"souviens[- ]toi|retiens (bien |que )|m[ée]morise|n'oublie pas que|rappelle[- ]toi que", re.I)
+MOTS_MEMOIRE = re.compile(r"souviens[- ]toi|retiens (bien |que )|m[ée]morise|n'oublie pas que|rappelle[- ]toi que|"
+                          r"(?<!n')oublie (que|ce que|le fait|mon|ma|mes)", re.I)
 MOTS_WEB = re.compile(r"internet|en ligne|sur le web|\bweb\b|cherche|recherche|actualit|aujourd'hui|"
                       r"cette semaine|ce mois|r[ée]cent|derni[èe]re?s? (nouvelles|infos?|annonces?)|source", re.I)
 MAX_PAGES_PDF = 30
+MAX_CARS_TABLEUR = 60000        # au-delà, les lignes suivantes d'un tableur ne sont pas transmises
+# Fichiers acceptés (hors images) : dans le chat et dans les documents de projet
+TYPES_DOCUMENTS = ["pdf", "txt", "md", "csv", "docx", "odt", "xlsx", "xlsm", "xls", "ods", "pptx", "odp"]
 TAILLE_MORCEAU = 1200
 CHEVAUCHEMENT = 200
 NB_EXTRAITS = 6
@@ -106,11 +114,17 @@ def db():
     CREATE TABLE IF NOT EXISTS morceaux (
         id INTEGER PRIMARY KEY AUTOINCREMENT, doc_id INTEGER, projet_id INTEGER,
         texte TEXT, vecteur BLOB);
+    -- Versions d'une conversation : quand on modifie un message ou régénère une réponse, la suite
+    -- (à partir du message n° `position`) est rangée ici et reste consultable avec les flèches ‹ ›.
+    CREATE TABLE IF NOT EXISTS versions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, conv_id INTEGER, position INTEGER, numero INTEGER, contenu TEXT);
+    CREATE TABLE IF NOT EXISTS versions_actives (
+        conv_id INTEGER, position INTEGER, numero INTEGER, PRIMARY KEY (conv_id, position));
     """)
     # Mise à niveau d'une base créée par la version 1
     if "projet_id" not in _colonnes(con, "conversations"):
         con.execute("ALTER TABLE conversations ADD COLUMN projet_id INTEGER")
-    for col in ("images", "raisonnement", "sources"):
+    for col in ("images", "raisonnement", "sources", "donnees", "analyse"):
         if col not in _colonnes(con, "messages"):
             con.execute(f"ALTER TABLE messages ADD COLUMN {col} TEXT")
     con.commit()
@@ -154,28 +168,31 @@ def conversation(con, conv_id):
 
 def charger_messages(con, conv_id):
     lignes = con.execute(
-        "SELECT id, role, contenu, affichage, modele, raison, images, raisonnement, sources "
+        "SELECT id, role, contenu, affichage, modele, raison, images, raisonnement, sources, donnees, analyse "
         "FROM messages WHERE conv_id=? ORDER BY id", (conv_id,)).fetchall()
-    cles = ("id", "role", "contenu", "affichage", "modele", "raison", "images", "raisonnement", "sources")
+    cles = ("id", "role", "contenu", "affichage", "modele", "raison", "images", "raisonnement", "sources",
+            "donnees", "analyse")
     out = []
     for l in lignes:
         m = dict(zip(cles, l))
-        m["images"] = json.loads(m["images"]) if m["images"] else []
-        m["sources"] = json.loads(m["sources"]) if m["sources"] else []
+        for cle in ("images", "sources", "donnees", "analyse"):
+            m[cle] = json.loads(m[cle]) if m[cle] else []
         out.append(m)
     return out
 
 
 def ajouter_message(con, conv_id, role, contenu, affichage=None, modele=None, raison=None,
-                    images=None, raisonnement=None, sources=None):
+                    images=None, raisonnement=None, sources=None, donnees=None, analyse=None):
     t = time.time()
-    con.execute(
-        "INSERT INTO messages (conv_id, role, contenu, affichage, modele, raison, cree, images, raisonnement, sources) "
-        "VALUES (?,?,?,?,?,?,?,?,?,?)",
+    cur = con.execute(
+        "INSERT INTO messages (conv_id, role, contenu, affichage, modele, raison, cree, images, raisonnement, sources, "
+        "donnees, analyse) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
         (conv_id, role, contenu, affichage or contenu, modele, raison, t,
-         json.dumps(images or []), raisonnement, json.dumps(sources or [])))
+         json.dumps(images or []), raisonnement, json.dumps(sources or []),
+         json.dumps(donnees or []), json.dumps(analyse or [])))
     con.execute("UPDATE conversations SET modifie=? WHERE id=?", (t, conv_id))
     con.commit()
+    return cur.lastrowid
 
 
 def supprimer_messages_depuis(con, message_id):
@@ -193,7 +210,75 @@ def renommer(con, conv_id, titre):
     con.commit()
 
 
+def numero_actif(con, conv_id, position):
+    r = con.execute("SELECT numero FROM versions_actives WHERE conv_id=? AND position=?",
+                    (conv_id, position)).fetchone()
+    return r[0] if r else 1
+
+
+def numeros_versions(con, conv_id, position):
+    """Numéros des versions disponibles à cette position (la version affichée comprise), triés."""
+    numeros = {n for (n,) in con.execute("SELECT numero FROM versions WHERE conv_id=? AND position=?",
+                                         (conv_id, position))}
+    return sorted(numeros | {numero_actif(con, conv_id, position)}) if numeros else []
+
+
+def archiver_suite(con, conv_id, position):
+    """Range dans `versions` les messages à partir de `position`, avec les versions qui en dépendent,
+    puis les supprime de la conversation. Renvoie le numéro donné à cette version."""
+    cur = con.execute("SELECT * FROM messages WHERE conv_id=? ORDER BY id", (conv_id,))
+    cols = [c[0] for c in cur.description]
+    lignes = [dict(zip(cols, r)) for r in cur.fetchall()][position:]
+    numero = numero_actif(con, conv_id, position)
+    if not lignes:
+        return numero
+    contenu = {
+        "messages": [{k: v for k, v in l.items() if k != "id"} for l in lignes],
+        "versions": con.execute("SELECT position, numero, contenu FROM versions WHERE conv_id=? AND position>?",
+                                (conv_id, position)).fetchall(),
+        "actives": con.execute("SELECT position, numero FROM versions_actives WHERE conv_id=? AND position>?",
+                               (conv_id, position)).fetchall(),
+    }
+    con.execute("INSERT INTO versions (conv_id, position, numero, contenu) VALUES (?,?,?,?)",
+                (conv_id, position, numero, json.dumps(contenu)))
+    con.execute("DELETE FROM versions WHERE conv_id=? AND position>?", (conv_id, position))
+    con.execute("DELETE FROM versions_actives WHERE conv_id=? AND position>?", (conv_id, position))
+    con.commit()
+    supprimer_messages_depuis(con, lignes[0]["id"])
+    return numero
+
+
+def nouvelle_version(con, conv_id, position):
+    """Avant de modifier le message n° `position` (ou de régénérer sa réponse) : garde l'ancienne suite."""
+    archiver_suite(con, conv_id, position)
+    numero = max((n for (n,) in con.execute(
+        "SELECT numero FROM versions WHERE conv_id=? AND position=?", (conv_id, position))), default=0) + 1
+    con.execute("INSERT OR REPLACE INTO versions_actives VALUES (?,?,?)", (conv_id, position, numero))
+    con.commit()
+
+
+def changer_version(con, conv_id, position, numero):
+    """Affiche une autre version de la suite de la conversation à partir de `position`."""
+    r = con.execute("SELECT id, contenu FROM versions WHERE conv_id=? AND position=? AND numero=?",
+                    (conv_id, position, numero)).fetchone()
+    if not r:
+        return
+    archiver_suite(con, conv_id, position)
+    contenu = json.loads(r[1])
+    for m in contenu["messages"]:
+        con.execute(f"INSERT INTO messages ({', '.join(m)}) VALUES ({', '.join('?' * len(m))})", list(m.values()))
+    con.executemany("INSERT INTO versions (conv_id, position, numero, contenu) VALUES (?,?,?,?)",
+                    [(conv_id, *v) for v in contenu["versions"]])
+    con.executemany("INSERT OR REPLACE INTO versions_actives VALUES (?,?,?)",
+                    [(conv_id, *a) for a in contenu["actives"]])
+    con.execute("DELETE FROM versions WHERE id=?", (r[0],))
+    con.execute("INSERT OR REPLACE INTO versions_actives VALUES (?,?,?)", (conv_id, position, numero))
+    con.commit()
+
+
 def supprimer_conversation(con, conv_id):
+    con.execute("DELETE FROM versions WHERE conv_id=?", (conv_id,))
+    con.execute("DELETE FROM versions_actives WHERE conv_id=?", (conv_id,))
     con.execute("DELETE FROM messages WHERE conv_id=?", (conv_id,))
     con.execute("DELETE FROM conversations WHERE id=?", (conv_id,))
     con.commit()
@@ -340,6 +425,71 @@ def lire_docx(data: bytes):
     return "\n".join(p.text for p in d.paragraphs)
 
 
+def lire_tableur(nom, data):
+    """Chaque feuille en CSV (séparateur ;), avec ses dimensions. Les formules donnent leur dernière valeur
+    calculée. Les très grandes feuilles sont coupées."""
+    import pandas as pd
+    moteur = "odf" if nom.lower().endswith(".ods") else None
+    feuilles = pd.read_excel(io.BytesIO(data), sheet_name=None, header=None, engine=moteur)
+    budget = MAX_CARS_TABLEUR
+    morceaux = []
+    for nom_feuille, df in feuilles.items():
+        df = df.dropna(how="all").dropna(axis=1, how="all")
+        entete = f"--- Feuille « {nom_feuille} » : {len(df)} lignes × {len(df.columns)} colonnes ---"
+        if df.empty:
+            morceaux.append(entete + "\n(vide)")
+            continue
+        csv = df.to_csv(sep=";", index=False, header=False, lineterminator="\n")
+        if len(csv) > budget:
+            coupe = csv[:max(budget, 2000)]
+            coupe = coupe[:coupe.rfind("\n") + 1]
+            vues = coupe.count("\n")
+            csv = coupe + f"[… {len(df) - vues} lignes suivantes non incluses : fichier trop grand]\n"
+        budget = max(0, budget - len(csv))
+        morceaux.append(f"{entete}\n{csv}")
+    return "\n".join(morceaux)
+
+
+def lire_pptx(data):
+    """Texte de chaque diapositive : titres, zones de texte, tableaux, groupes et notes."""
+    from pptx import Presentation
+    from pptx.enum.shapes import MSO_SHAPE_TYPE
+
+    def textes(formes):
+        for f in formes:
+            if f.shape_type == MSO_SHAPE_TYPE.GROUP:
+                yield from textes(f.shapes)
+            elif getattr(f, "has_table", False) and f.has_table:
+                for ligne in f.table.rows:
+                    yield " | ".join(c.text.strip() for c in ligne.cells)
+            elif getattr(f, "has_text_frame", False) and f.has_text_frame and f.text_frame.text.strip():
+                yield f.text_frame.text.strip()
+
+    pres = Presentation(io.BytesIO(data))
+    morceaux = []
+    for i, diapo in enumerate(pres.slides, 1):
+        bloc = [f"--- Diapositive {i} ---", *textes(diapo.shapes)]
+        if diapo.has_notes_slide and diapo.notes_slide.notes_text_frame.text.strip():
+            bloc.append("Notes : " + diapo.notes_slide.notes_text_frame.text.strip())
+        morceaux.append("\n".join(bloc))
+    return "\n\n".join(morceaux)
+
+
+def lire_odf(data, presentation=False):
+    """Texte d'un document LibreOffice (.odt) ou d'une présentation (.odp)."""
+    from odf import draw, teletype, text
+    from odf.opendocument import load
+    doc = load(io.BytesIO(data))
+    if presentation:
+        morceaux = []
+        for i, page in enumerate(doc.getElementsByType(draw.Page), 1):
+            lignes = [teletype.extractText(p).strip() for p in page.getElementsByType(text.P)]
+            morceaux.append(f"--- Diapositive {i} ---\n" + "\n".join(l for l in lignes if l))
+        return "\n\n".join(morceaux)
+    return "\n".join(teletype.extractText(e) for e in doc.text.childNodes
+                     if e.qname[1] in ("p", "h", "list", "table", "section"))
+
+
 def lire_fichier_texte(client, nom, data, cat, statut=None):
     """Texte d'un fichier non-image. Renvoie (texte, ocr_utilise)."""
     nom_l = nom.lower()
@@ -347,6 +497,12 @@ def lire_fichier_texte(client, nom, data, cat, statut=None):
         return lire_pdf(client, data, cat, statut)
     if nom_l.endswith(".docx"):
         return lire_docx(data), False
+    if nom_l.endswith((".xlsx", ".xlsm", ".xls", ".ods")):
+        return lire_tableur(nom, data), False
+    if nom_l.endswith(".pptx"):
+        return lire_pptx(data), False
+    if nom_l.endswith((".odt", ".odp")):
+        return lire_odf(data, presentation=nom_l.endswith(".odp")), False
     return data.decode("utf-8", errors="replace"), False
 
 
@@ -447,6 +603,77 @@ def lire_page(url):
         return None
 
 
+# ---------------------------------------------------------------------------
+# Liens collés dans le message
+# ---------------------------------------------------------------------------
+LIEN = re.compile(r"(?:https?://|\bwww\.)[^\s<>\"'«»\[\]{}|\\^`]+", re.I)
+MAX_LIENS = 5
+MAX_CARS_LIEN = 30000
+NAVIGATEUR = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+              "(KHTML, like Gecko) Chrome/140.0 Safari/537.36")
+
+
+def extraire_liens(texte):
+    liens = []
+    for brut in LIEN.findall(texte or ""):
+        url = brut.rstrip(".,;:!?)…")
+        url = url if url.lower().startswith("http") else "https://" + url
+        if url not in liens:
+            liens.append(url)
+    return liens[:MAX_LIENS]
+
+
+def telecharger(url):
+    """Réponse HTTP : d'abord avec l'identité par défaut, puis comme un navigateur si le site refuse."""
+    from trafilatura.downloads import fetch_response
+    from trafilatura.settings import use_config
+    rep = None
+    for agent in (None, NAVIGATEUR):
+        config = use_config()
+        config.set("DEFAULT", "DOWNLOAD_TIMEOUT", "15")
+        if agent:
+            config.set("DEFAULT", "USER_AGENTS", agent)
+        essai = fetch_response(url, with_headers=True, decode=False, config=config)
+        if essai and essai.status == 200 and essai.data:
+            return essai
+        rep = essai or rep
+    return rep
+
+
+def lire_lien(client, cat, url):
+    """{"url", "titre", "texte", "erreur"} pour une page web ou un PDF en ligne."""
+    import trafilatura
+    lien = {"url": url, "titre": url, "texte": "", "erreur": ""}
+    try:
+        rep = telecharger(url)
+        if rep is None:
+            lien["erreur"] = "site injoignable"
+        elif rep.status != 200 or not rep.data:
+            lien["erreur"] = f"le site refuse l'accès (code {rep.status})"
+        elif "pdf" in (rep.headers or {}).get("content-type", "").lower() or rep.data[:5] == b"%PDF-":
+            lien["texte"], _ = lire_pdf(client, rep.data, cat)
+            lien["titre"] = url.rstrip("/").rsplit("/", 1)[-1] or url
+        else:
+            html = trafilatura.utils.decode_file(rep.data)
+            lien["texte"] = trafilatura.extract(html, url=url, include_tables=True) or ""
+            meta = trafilatura.extract_metadata(html)
+            if meta and meta.title:
+                lien["titre"] = meta.title
+        if not lien["erreur"] and not lien["texte"].strip():
+            lien["erreur"] = "aucun texte lisible (page vide ou affichée par JavaScript)"
+    except Exception as e:
+        lien["erreur"] = f"lecture impossible ({e})"
+    if len(lien["texte"]) > MAX_CARS_LIEN:
+        lien["texte"] = lien["texte"][:MAX_CARS_LIEN] + "\n[… suite de la page coupée]"
+    return lien
+
+
+def lire_liens(client, cat, liens):
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=len(liens)) as pool:
+        return list(pool.map(lambda u: lire_lien(client, cat, u), liens))
+
+
 def recherche_web(requete, n=5, pages_lues=3):
     from concurrent.futures import ThreadPoolExecutor
     from ddgs import DDGS
@@ -466,6 +693,153 @@ def recherche_web(requete, n=5, pages_lues=3):
             texte = contenus[i][:4000]
         sources.append({"titre": r.get("title", ""), "url": r.get("href", ""), "texte": texte})
     return sources
+
+
+# ---------------------------------------------------------------------------
+# Recherche approfondie : plan → recherches → notes par page → second tour → rapport
+# ---------------------------------------------------------------------------
+MAX_REQUETES_TOUR1 = 12
+MAX_REQUETES_TOUR2 = 4
+MAX_PAGES = 24                  # pages lues en tout
+CARS_PAR_PAGE = 12000           # texte d'une page transmis pour la prise de notes
+CONSIGNES_RAPPORT = """\
+Tu rédiges un rapport de recherche à partir des notes numérotées fournies ([n] renvoie à la source n).
+Structure :
+# Titre
+**Synthèse** : la réponse directe à la question en 5 à 8 lignes.
+## Sections thématiques (une par grand axe), avec un tableau quand on compare des options, des chiffres ou des dates.
+## Points de vigilance : désaccords entre sources, informations datées, manquantes ou incertaines.
+Cite chaque fait, chiffre ou date avec sa source [n]. N'utilise que les notes : n'invente rien et dis \
+clairement quand les notes ne permettent pas de répondre à une partie de la question. Ne fais pas de liste \
+des sources à la fin : l'application l'affiche."""
+
+
+def json_dans(texte, defaut):
+    """Premier objet ou tableau JSON trouvé dans une réponse de modèle."""
+    for motif in (r"\{.*\}", r"\[.*\]"):
+        if m := re.search(motif, texte or "", re.S):
+            try:
+                return json.loads(m.group(0))
+            except json.JSONDecodeError:
+                pass
+    return defaut
+
+
+def appel_rapide(client, cat, systeme, demande, max_tokens=3000):
+    """Appel au modèle des tâches internes (gpt-oss), avec un nouvel essai en cas de raté passager."""
+    for essai in range(2):
+        try:
+            r = client.with_options(timeout=60).chat.completions.create(
+                model=modele_ok(MODELES["resume"], cat), temperature=0, max_tokens=max_tokens,
+                messages=[{"role": "system", "content": systeme}, {"role": "user", "content": demande}])
+            return r.choices[0].message.content or ""
+        except Exception:
+            if essai:
+                raise
+            time.sleep(1)
+
+
+def plan_recherche(client, cat, question, historique):
+    contexte = "\n".join(f"{m['role']}: {m['affichage'][:300]}" for m in historique[-4:])
+    brut = appel_rapide(client, cat, (
+        f"Date du jour : {dt.date.today().strftime('%d/%m/%Y')}. Tu prépares une recherche documentaire sur "
+        "internet. Découpe la question en 4 à 6 axes complémentaires et donne pour chacun 2 requêtes de moteur "
+        "de recherche (5 à 10 mots, en français ; ajoute une requête en anglais si le sujet est international). "
+        'Réponds uniquement en JSON : {"titre": "…", "axes": [{"axe": "…", "requetes": ["…", "…"]}]}'),
+        f"{contexte}\nQuestion : {question[:3000]}")
+    plan = json_dans(brut, {})
+    axes = [a for a in plan.get("axes", []) if isinstance(a, dict) and a.get("requetes")] if isinstance(plan, dict) else []
+    if not axes:
+        axes = [{"axe": question[:80], "requetes": [question[:200]]}]
+    return (plan.get("titre") if isinstance(plan, dict) else None) or question[:80], axes
+
+
+def chercher_pages(requetes, deja, max_pages):
+    """Résultats de plusieurs requêtes, dédoublonnés, puis lus en parallèle."""
+    from concurrent.futures import ThreadPoolExecutor
+    from ddgs import DDGS
+    candidats = []
+    for q in requetes:
+        try:
+            bruts = DDGS().text(q, max_results=6, region="fr-fr")
+        except Exception:
+            bruts = []
+        for r in bruts:
+            url = r.get("href", "")
+            if (url.startswith("http") and "bing.com/aclick" not in url and "duckduckgo.com/y.js" not in url
+                    and url not in deja and len(candidats) < max_pages * 2):
+                deja.add(url)
+                candidats.append({"titre": r.get("title", ""), "url": url, "extrait": r.get("body", ""), "requete": q})
+        time.sleep(0.5)  # ménage le moteur de recherche
+    # Les premiers résultats de chaque requête d'abord, pour couvrir tous les axes
+    rang = {}
+    for c in candidats:
+        rang[c["requete"]] = rang.get(c["requete"], 0) + 1
+        c["rang"] = rang[c["requete"]]
+    candidats = sorted(candidats, key=lambda c: c["rang"])[:max_pages]
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        textes = list(pool.map(lire_page, [c["url"] for c in candidats]))
+    for c, t in zip(candidats, textes):
+        c["texte"] = t if t and len(t) > 300 else c["extrait"]
+    return [c for c in candidats if c["texte"]]
+
+
+def prendre_notes(client, cat, question, pages):
+    """Notes utiles de chaque page (en parallèle) ; les pages sans intérêt sont écartées."""
+    from concurrent.futures import ThreadPoolExecutor
+    systeme = ("Tu prends des notes pour une recherche documentaire. À partir de la page fournie, extrais en "
+               "puces les faits, chiffres, dates, définitions et positions utiles pour répondre à la question, "
+               "précisément et sans rien ajouter (12 puces au plus). Indique la date de la page si elle est "
+               "visible. Si la page n'apporte rien d'utile, réponds exactement AUCUN.")
+
+    def une(page):
+        try:
+            notes = appel_rapide(client, cat, systeme, f"Question : {question[:1500]}\n\nPage : {page['titre']} "
+                                 f"— {page['url']}\n\n{page['texte'][:CARS_PAR_PAGE]}", max_tokens=2500).strip()
+        except Exception:
+            return None
+        return None if not notes or notes.upper().startswith("AUCUN") else notes
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        resultats = list(pool.map(une, pages))
+    return [dict(p, notes=n) for p, n in zip(pages, resultats) if n]
+
+
+def lacunes(client, cat, question, axes, notes):
+    brut = appel_rapide(client, cat, (
+        "Tu fais le point sur une recherche documentaire. D'après les notes déjà prises, quelles informations "
+        f"importantes manquent pour bien répondre ? Donne au plus {MAX_REQUETES_TOUR2} nouvelles requêtes de "
+        "moteur de recherche ciblées, de 4 à 8 mots chacune, sans opérateur (pas de site:, ni guillemets), "
+        'en JSON : ["…", "…"]. Réponds [] si les notes suffisent.'),
+        f"Question : {question[:1500]}\nAxes : {'; '.join(a['axe'] for a in axes)}\n\nNotes :\n"
+        + "\n\n".join(f"- {n['titre']} : {n['notes'][:600]}" for n in notes)[:20000])
+    requetes = json_dans(brut, [])
+    return [str(q) for q in requetes if str(q).strip()][:MAX_REQUETES_TOUR2] if isinstance(requetes, list) else []
+
+
+def recherche_approfondie(client, cat, question, historique, etape):
+    """`etape(texte)` affiche l'avancement. Renvoie (titre, notes par page, journal en Markdown)."""
+    journal = []
+
+    def noter(ligne):
+        journal.append(ligne)
+        etape(ligne)
+    titre, axes = plan_recherche(client, cat, question, historique)
+    noter("**Plan** : " + " · ".join(a["axe"] for a in axes))
+    requetes = list(dict.fromkeys(q for a in axes for q in a["requetes"]))[:MAX_REQUETES_TOUR1]
+    deja = set()
+    noter(f"**Recherches** ({len(requetes)}) : " + " · ".join(f"« {q} »" for q in requetes))
+    pages = chercher_pages(requetes, deja, MAX_PAGES - 6)
+    noter(f"**Lecture** : {len(pages)} pages")
+    notes = prendre_notes(client, cat, question, pages)
+    noter(f"**Notes** : {len(notes)} pages utiles sur {len(pages)}")
+    complements = lacunes(client, cat, question, axes, notes) if notes else []
+    if complements:
+        noter("**Second tour** : " + " · ".join(f"« {q} »" for q in complements))
+        pages2 = chercher_pages(complements, deja, MAX_PAGES - len(pages))
+        notes2 = prendre_notes(client, cat, question, pages2)
+        notes += notes2
+        noter(f"**Second tour** : {len(notes2)} pages utiles sur {len(pages2)}")
+    return titre, notes, "\n\n".join(journal)
 
 
 # ---------------------------------------------------------------------------
@@ -504,20 +878,149 @@ def router(client, texte, a_image, cat, contexte_long):
 # ---------------------------------------------------------------------------
 # Mémoire
 # ---------------------------------------------------------------------------
-def extraire_souvenir(client, texte, cat):
-    r = client.chat.completions.create(
-        model=modele_ok(MODELES["rapide"], cat),
+MAX_SOUVENIRS = 60               # au-delà, la mémoire automatique n'ajoute plus rien (seulement des corrections)
+CONSIGNES_MEMOIRE = """\
+Tu tiens la mémoire d'un assistant : une liste courte de faits durables sur son utilisateur, réutilisés dans \
+toutes ses conversations. On te donne la mémoire actuelle (numérotée) et le dernier échange.
+
+Retiens seulement ce que l'utilisateur dit de LUI-MÊME et qui restera vrai et utile dans des semaines : métier, \
+fonction, organisation, domaine d'expertise, projets suivis dans la durée, outils utilisés, langue, préférences \
+sur la façon de lui répondre (longueur, ton, format), contraintes récurrentes.
+Ne retiens pas : la tâche du moment, les questions ponctuelles, ce qui vient d'un document, d'une page web ou de \
+la réponse de l'assistant, les informations sur d'autres personnes, les données sensibles (santé, opinions \
+politiques ou religieuses, syndicat, vie privée, orientation sexuelle, origine), sauf si l'utilisateur demande \
+explicitement de les retenir. Jamais de mot de passe, clé, code, numéro bancaire ou de sécurité sociale, même sur demande.
+Si un fait contredit la mémoire, modifie l'élément concerné au lieu d'en ajouter un. Si l'utilisateur demande \
+d'oublier quelque chose, supprime l'élément. N'ajoute rien qui soit déjà dans la mémoire, même formulé autrement.
+Chaque élément : une phrase courte, sans « l'utilisateur » (ex. « Chargé de mission à la DINUM. », \
+« Préfère des réponses courtes, sans listes. »).
+
+Dans la grande majorité des échanges il n'y a rien à retenir. Réponds uniquement par un objet JSON :
+{"ajouter": ["…"], "modifier": [{"numero": 2, "texte": "…"}], "supprimer": [3]}
+avec des listes vides s'il n'y a rien à changer."""
+
+
+def elements_memoire(profil):
+    return [re.sub(r"^[-*•]\s*", "", l.strip()) for l in (profil or "").splitlines() if l.strip()]
+
+
+def analyser_memoire(client, cat, texte, reponse, profil, explicite=False):
+    """Demande au modèle ce qu'il faut changer dans la mémoire après cet échange.
+    Renvoie (nouvelle liste d'éléments, liste des changements lisibles)."""
+    elements = elements_memoire(profil)
+    memoire = "\n".join(f"{i}. {e}" for i, e in enumerate(elements, 1)) or "(vide)"
+    demande = (f"Mémoire actuelle :\n{memoire}\n\nMessage de l'utilisateur :\n{texte[:4000]}\n\n"
+               f"Réponse de l'assistant (contexte seulement, n'en retiens rien) :\n{(reponse or '')[:1500]}")
+    if explicite:
+        demande += "\n\nL'utilisateur demande explicitement de retenir ou d'oublier quelque chose : fais-le."
+    for essai in range(2):  # un nouvel essai si l'API a un raté passager
+        try:
+            r = client.with_options(timeout=30).chat.completions.create(
+                model=modele_ok(MODELES["resume"], cat), temperature=0, max_tokens=2000,
+                messages=[{"role": "system", "content": CONSIGNES_MEMOIRE}, {"role": "user", "content": demande}])
+            break
+        except Exception:
+            if essai:
+                raise
+            time.sleep(1)
+    brut = r.choices[0].message.content or ""
+    m = re.search(r"\{.*\}", brut, re.S)
+    if not m:
+        return elements, []
+    try:
+        ordres = json.loads(m.group(0))
+    except json.JSONDecodeError:
+        return elements, []
+    nouveaux, changements = list(elements), []
+    for mod in ordres.get("modifier") or []:
+        try:
+            i, txt = int(mod["numero"]) - 1, str(mod["texte"]).strip()
+        except (KeyError, TypeError, ValueError):
+            continue
+        if 0 <= i < len(elements) and txt and txt != elements[i]:
+            nouveaux[i] = txt
+            changements.append(f"« {elements[i]} » → « {txt} »")
+    supprimes = set()
+    for n in ordres.get("supprimer") or []:
+        try:
+            i = int(n) - 1
+        except (TypeError, ValueError):
+            continue
+        if 0 <= i < len(elements) and i not in supprimes:
+            supprimes.add(i)
+            changements.append(f"oublié « {elements[i]} »")
+    nouveaux = [e for i, e in enumerate(nouveaux) if i not in supprimes]
+    deja = {e.casefold().rstrip(". ") for e in nouveaux}
+    for txt in ordres.get("ajouter") or []:
+        txt = str(txt).strip()
+        if txt and txt.casefold().rstrip(". ") not in deja and (explicite or len(nouveaux) < MAX_SOUVENIRS):
+            nouveaux.append(txt)
+            deja.add(txt.casefold().rstrip(". "))
+            changements.append(txt)
+    return nouveaux, changements
+
+
+def mettre_a_jour_memoire(con, client, cat, texte, reponse, explicite=False):
+    """Met à jour le profil enregistré ; renvoie les changements (liste vide si rien n'a changé)."""
+    nouveaux, changements = analyser_memoire(client, cat, texte, reponse, reglage(con, "profil"), explicite)
+    if changements:
+        set_reglage(con, "profil", "\n".join(f"- {e}" for e in nouveaux))
+    return changements
+
+
+# ---------------------------------------------------------------------------
+# Styles de réponse
+# ---------------------------------------------------------------------------
+STYLES = {
+    "Normal": "",
+    "Concis": "Réponds de façon brève et directe : l'essentiel en 120 mots au plus (quelques phrases ou une "
+              "courte liste), sans titre, sans introduction, sans reformuler la question, sans conclusion ni "
+              "formule de politesse. Développe seulement si on te le demande.",
+    "Détaillé": "Réponds de façon complète et approfondie : contexte, explications étape par étape, exemples "
+                "concrets, nuances, limites et points d'attention. Structure avec des titres quand la réponse est longue.",
+    "Formel": "Adopte un registre administratif soutenu, comme dans une note ou un courrier officiel : vouvoiement, "
+              "phrases complètes, vocabulaire précis, ton neutre, ni familiarité, ni émoji, ni point d'exclamation.",
+    "Pédagogique": "Explique comme à quelqu'un qui découvre le sujet : définis les termes techniques, avance pas à "
+                   "pas, utilise des analogies et des exemples concrets, et termine par un court résumé des points clés.",
+}
+DESCRIPTIONS_STYLES = {
+    "Normal": "Réponses par défaut",
+    "Concis": "Court et direct",
+    "Détaillé": "Complet, avec exemples et nuances",
+    "Formel": "Registre administratif, vouvoiement",
+    "Pédagogique": "Explications pas à pas, termes définis",
+}
+
+
+def styles_perso(con):
+    try:
+        return json.loads(reglage(con, "styles_perso", "[]"))
+    except json.JSONDecodeError:
+        return []
+
+
+def tous_styles(con):
+    """{nom: consignes} : styles fournis, puis ceux de l'utilisateur."""
+    return {**STYLES, **{s["nom"]: s["consignes"] for s in styles_perso(con) if s["nom"] not in STYLES}}
+
+
+def decrire_style(client, cat, exemple):
+    """Déduit des consignes de style à partir d'un texte écrit par l'utilisateur."""
+    r = client.with_options(timeout=60).chat.completions.create(
+        model=modele_ok(MODELES["resume"], cat), temperature=0.2, max_tokens=2000,
         messages=[{"role": "system", "content": (
-            "L'utilisateur demande de retenir une information. Reformule-la en UNE phrase courte, "
-            "à la 2e personne du singulier côté assistant (ex. « Préfère des réponses courtes. »). "
-            "Réponds uniquement par cette phrase.")},
-            {"role": "user", "content": texte}],
-        temperature=0, max_tokens=80)
+            "On te donne un texte écrit par l'utilisateur. Décris sa manière d'écrire sous forme de consignes "
+            "à donner à un assistant pour qu'il écrive pareil : 5 à 8 puces courtes commençant par un verbe à "
+            "l'impératif (longueur des phrases, registre, ton, tutoiement ou vouvoiement, structure, vocabulaire, "
+            "mise en forme). Ne reprends rien du contenu du texte, seulement la manière d'écrire. "
+            "Réponds uniquement par les puces.")},
+            {"role": "user", "content": exemple[:8000]}])
     return (r.choices[0].message.content or "").strip()
 
 
-def prompt_systeme(con, projet):
-    morceaux = [SYSTEM_PROMPT, f"Date du jour : {dt.date.today().strftime('%d/%m/%Y')}."]
+def prompt_systeme(con, projet, style=None):
+    morceaux = [SYSTEM_PROMPT, f"Date du jour : {dt.date.today().strftime('%d/%m/%Y')}.", CONSIGNES_FICHIERS,
+                CONSIGNES_APERCU]
     profil = reglage(con, "profil").strip()
     consignes = reglage(con, "consignes").strip()
     if profil:
@@ -526,6 +1029,10 @@ def prompt_systeme(con, projet):
         morceaux.append("Consignes permanentes de l'utilisateur :\n" + consignes)
     if projet and (projet[2] or "").strip():
         morceaux.append(f"Consignes du projet « {projet[1]} » :\n{projet[2]}")
+    if style and style.get("consignes"):
+        morceaux.append(f"Style de réponse choisi par l'utilisateur (« {style['nom']} »), prioritaire sur les autres "
+                        f"indications de forme :\n{style['consignes']}\nCe style porte sur la forme de tes réponses : "
+                        "il ne réduit pas le contenu d'un fichier, d'un aperçu ou d'une analyse demandés.")
     return "\n\n".join(morceaux)
 
 
@@ -687,25 +1194,39 @@ def resumer_en_arriere_plan(client, cat, conv_id, titre, messages):
 # ---------------------------------------------------------------------------
 # Génération (flux + raisonnement)
 # ---------------------------------------------------------------------------
-def generer(client, modele, messages):
+def generer(client, modele, messages, partiel, arret=None, temperature=0.4):
+    """Affiche la réponse au fil de l'eau. `partiel` reçoit le texte déjà écrit, pour le garder
+    si l'utilisateur clique sur Stop (Streamlit interrompt alors le script à l'affichage suivant).
+    Avec `arret` (expression régulière), la génération s'arrête dès qu'un bloc correspondant est complet :
+    seul le texte qui le précède reste affiché."""
     zone_raison = st.empty()
     zone_texte = st.empty()
     texte, raison, exp_zone = "", "", None
-    flux = client.chat.completions.create(model=modele, messages=messages, stream=True, temperature=0.4)
-    for morceau in flux:
-        if not morceau.choices:
-            continue
-        d = morceau.choices[0].delta
-        r = getattr(d, "reasoning_content", None) or getattr(d, "reasoning", None)
-        if r:
-            raison += r
-            if exp_zone is None:
-                exp_zone = zone_raison.expander("Raisonnement du modèle", expanded=False).empty()
-            exp_zone.markdown(raison)
-        if d.content:
-            texte += d.content
-            zone_texte.markdown(texte + "▌")
-    zone_texte.markdown(texte)
+    partiel.update(texte="", raison="")
+    flux = client.chat.completions.create(model=modele, messages=messages, stream=True, temperature=temperature)
+    try:
+        for morceau in flux:
+            if not morceau.choices:
+                continue
+            d = morceau.choices[0].delta
+            r = getattr(d, "reasoning_content", None) or getattr(d, "reasoning", None)
+            if r:
+                raison += r
+                partiel["raison"] = raison
+                if exp_zone is None:
+                    exp_zone = zone_raison.expander("Raisonnement du modèle", expanded=False).empty()
+                exp_zone.markdown(raison)
+            if d.content:
+                texte += d.content
+                partiel["texte"] = texte
+                if arret and (bloc := arret.search(texte)):
+                    texte = texte[:bloc.end()]
+                    zone_texte.markdown(texte_en_cours(texte[:bloc.start()]))
+                    return texte, raison
+                zone_texte.markdown(texte_en_cours(texte) + "▌")
+    finally:
+        flux.close()  # arrête aussi la génération côté serveur (interruption ou bloc terminé)
+    zone_texte.markdown(texte_en_cours(texte))
     return texte, raison
 
 
@@ -730,17 +1251,714 @@ def export_docx(titre, messages):
     for m in messages:
         qui = "Moi" if m["role"] == "user" else f"Assistant ({m['modele']})"
         d.add_heading(qui, level=2)
-        for para in m["affichage"].split("\n"):
-            p = para.strip()
-            if p.startswith("#"):
-                d.add_heading(p.lstrip("#").strip(), level=3)
-            elif p.startswith(("- ", "* ")):
-                d.add_paragraph(p[2:].replace("**", ""), style="List Bullet")
-            elif p:
-                d.add_paragraph(p.replace("**", ""))
+        ajouter_markdown_docx(d, m["affichage"] or "", decalage=2)
     buf = io.BytesIO()
     d.save(buf)
     return buf.getvalue()
+
+
+# ---------------------------------------------------------------------------
+# Création de fichiers Word, Excel et PowerPoint
+# ---------------------------------------------------------------------------
+# Le modèle écrit le contenu dans un bloc ~~~fichier:<type> nom="…"  …  ~~~ que l'application
+# transforme en fichier téléchargeable.
+BLOC_FICHIER = re.compile(r'~~~fichier:(word|excel|powerpoint)[ \t]+nom="([^"\n]+)"[ \t]*\n(.*?)\n~~~[ \t]*(?=\n|$)',
+                          re.S | re.I)
+TYPES_FICHIER = {
+    "word": (".docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document", "description"),
+    "excel": (".xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "table_chart"),
+    "powerpoint": (".pptx", "application/vnd.openxmlformats-officedocument.presentationml.presentation", "slideshow"),
+}
+CONSIGNES_FICHIERS = """\
+Création de fichiers : quand l'utilisateur demande un fichier Word, Excel ou PowerPoint (ou un document, un tableau, \
+une présentation à télécharger), écris son contenu complet dans un bloc comme ci-dessous ; l'application le transforme \
+en fichier téléchargeable. Ne dis jamais que tu ne peux pas créer de fichier. Hors du bloc, présente-le en une ou deux phrases.
+- Word :
+~~~fichier:word nom="Nom du document.docx"
+contenu en Markdown : # titres, listes - ou 1., tableaux Markdown, **gras**, *italique*
+~~~
+- Excel : une feuille par titre « ## Nom de la feuille », suivi d'un tableau Markdown dont la première ligne \
+est l'en-tête (ligne 1 du tableur ; les données commencent en ligne 2, colonne A). Nombres sans unité ni espace \
+(1200.5, 12%). Formules permises, en anglais avec des virgules : =SUM(B2:B10), =AVERAGE(C2:C5), =IF(B2>0,"oui","non").
+~~~fichier:excel nom="Nom du classeur.xlsx"
+## Budget
+| Poste | Montant |
+|---|---|
+| Salle | 1200 |
+| Total | =SUM(B2:B2) |
+~~~
+- PowerPoint : « # Titre » = diapositive de titre (la ligne suivante = sous-titre) ; « ## Titre » = nouvelle \
+diapositive, suivie de puces « - » (sous-puces décalées de 2 espaces, 6 puces maximum par diapositive) ou d'un \
+tableau Markdown ; une ligne « Notes : … » ajoute des notes de l'orateur.
+~~~fichier:powerpoint nom="Nom de la présentation.pptx"
+# Titre de la présentation
+Sous-titre
+## Première partie
+- Idée principale
+  - Détail
+Notes : ce que l'orateur doit dire
+~~~"""
+
+_INLINE = re.compile(r"(\*\*[^*\n]+\*\*|__[^_\n]+__|\*[^*\n]+\*|`[^`\n]+`|\[[^\]\n]+\]\([^)\n]+\))")
+
+
+def morceaux_inline(texte):
+    """[(texte, gras, italique, code)] à partir du Markdown d'une ligne."""
+    out = []
+    for bout in _INLINE.split(texte):
+        if not bout:
+            continue
+        if bout.startswith(("**", "__")) and len(bout) > 4:
+            out.append((bout[2:-2], True, False, False))
+        elif bout.startswith("*") and bout.endswith("*") and len(bout) > 2:
+            out.append((bout[1:-1], False, True, False))
+        elif bout.startswith("`") and len(bout) > 2:
+            out.append((bout[1:-1], False, False, True))
+        elif bout.startswith("[") and "](" in bout:
+            lib, url = bout[1:-1].split("](", 1)
+            out.append((f"{lib} ({url})", False, False, False))
+        else:
+            out.append((bout, False, False, False))
+    return out
+
+
+def texte_brut(texte):
+    return "".join(t for t, *_ in morceaux_inline(texte))
+
+
+def lignes_tableau(lignes):
+    """Lignes d'un tableau Markdown -> liste de listes de cellules (sans la ligne de séparation)."""
+    rangs = []
+    for l in lignes:
+        cellules = [c.strip() for c in l.strip().strip("|").split("|")]
+        if all(re.fullmatch(r":?-{2,}:?", c) for c in cellules if c):
+            continue
+        rangs.append(cellules)
+    return rangs
+
+
+def blocs_markdown(texte):
+    """Découpe du Markdown en blocs : ("titre", niveau, txt), ("puce", niveau, txt), ("numero", niveau, txt),
+    ("citation", 0, txt), ("code", 0, txt), ("tableau", 0, rangs), ("para", 0, txt)."""
+    lignes, i, blocs = texte.split("\n"), 0, []
+    while i < len(lignes):
+        l = lignes[i]
+        s = l.strip()
+        if s.startswith("```") or s.startswith("~~~"):
+            j = i + 1
+            while j < len(lignes) and not lignes[j].strip().startswith(s[:3]):
+                j += 1
+            blocs.append(("code", 0, "\n".join(lignes[i + 1:j])))
+            i = j + 1
+            continue
+        if s.startswith("|"):
+            j = i
+            while j < len(lignes) and lignes[j].strip().startswith("|"):
+                j += 1
+            blocs.append(("tableau", 0, lignes_tableau(lignes[i:j])))
+            i = j
+            continue
+        retrait = (len(l) - len(l.lstrip(" "))) // 2
+        if m := re.match(r"(#{1,6})\s+(.*)", s):
+            blocs.append(("titre", len(m.group(1)), m.group(2)))
+        elif m := re.match(r"[-*+•]\s+(.*)", s):
+            blocs.append(("puce", retrait, m.group(1)))
+        elif m := re.match(r"\d+[.)]\s+(.*)", s):
+            blocs.append(("numero", retrait, m.group(1)))
+        elif s.startswith(">"):
+            blocs.append(("citation", 0, s.lstrip("> ")))
+        elif s and not re.fullmatch(r"[-*_]{3,}", s):
+            blocs.append(("para", 0, s))
+        i += 1
+    return blocs
+
+
+def ajouter_markdown_docx(d, texte, decalage=0):
+    from docx.shared import Pt
+
+    def remplir(p, txt):
+        for t, gras, ital, code in morceaux_inline(txt):
+            r = p.add_run(t)
+            r.bold, r.italic = gras or None, ital or None
+            if code:
+                r.font.name = "Consolas"
+
+    for genre, niveau, contenu in blocs_markdown(texte):
+        if genre == "titre":
+            remplir(d.add_heading(level=min(niveau + decalage, 9)), contenu)
+        elif genre in ("puce", "numero"):
+            style = "List Bullet" if genre == "puce" else "List Number"
+            remplir(d.add_paragraph(style=style + (f" {min(niveau + 1, 3)}" if niveau else "")), contenu)
+        elif genre == "citation":
+            remplir(d.add_paragraph(style="Quote"), contenu)
+        elif genre == "code":
+            r = d.add_paragraph().add_run(contenu)
+            r.font.name, r.font.size = "Consolas", Pt(9)
+        elif genre == "tableau" and contenu:
+            nb_col = max(len(r) for r in contenu)
+            t = d.add_table(rows=len(contenu), cols=nb_col)
+            t.style = "Table Grid"
+            for i, rang in enumerate(contenu):
+                for j, cel in enumerate(rang):
+                    p = t.cell(i, j).paragraphs[0]
+                    remplir(p, f"**{texte_brut(cel)}**" if i == 0 else cel)
+            d.add_paragraph()
+        elif genre == "para":
+            remplir(d.add_paragraph(), contenu)
+
+
+def creer_docx(texte):
+    import docx
+    d = docx.Document()
+    ajouter_markdown_docx(d, texte)
+    buf = io.BytesIO()
+    d.save(buf)
+    return buf.getvalue()
+
+
+def valeur_cellule(txt):
+    """Texte d'une cellule Markdown -> (valeur, format de nombre) pour Excel."""
+    s = texte_brut(txt).strip()
+    if s.startswith("="):
+        return s, None
+    brut = s.replace(" ", "").replace("\xa0", "").replace(" ", "").replace("€", "")
+    pourcent = brut.endswith("%")
+    brut = brut.rstrip("%")
+    if re.fullmatch(r"-?\d+,\d+", brut):
+        brut = brut.replace(",", ".")
+    if re.fullmatch(r"-?(0|[1-9]\d*)(\.\d+)?", brut):
+        n = float(brut)
+        n = int(n) if n.is_integer() and "." not in brut else n
+        return (n / 100, "0%" if float(n).is_integer() else "0.0%") if pourcent else (n, None)
+    return s, None
+
+
+def creer_xlsx(texte):
+    from openpyxl import Workbook
+    from openpyxl.styles import Alignment, Font, PatternFill
+    from openpyxl.utils import get_column_letter
+    sections = re.split(r"^##\s+(.+)$", texte, flags=re.M)
+    feuilles = [("Feuille1", sections[0])] if sections[0].strip() else []
+    feuilles += list(zip(sections[1::2], sections[2::2]))
+    wb = Workbook()
+    wb.remove(wb.active)
+    noms = set()
+    for nom, contenu in feuilles:
+        nom = re.sub(r"[\[\]:*?/\\]", "-", texte_brut(nom)).strip()[:31] or "Feuille"
+        while nom.lower() in noms:
+            nom = nom[:28] + f" {len(noms) + 1}"
+        noms.add(nom.lower())
+        ws = wb.create_sheet(nom)
+        rangs = []
+        for genre, _, c in blocs_markdown(contenu):
+            if genre == "tableau":
+                rangs = c
+                break
+        for i, rang in enumerate(rangs, 1):
+            for j, cel in enumerate(rang, 1):
+                valeur, fmt = valeur_cellule(cel)
+                case = ws.cell(row=i, column=j, value=valeur)
+                if fmt:
+                    case.number_format = fmt
+                if i == 1:
+                    case.font = Font(bold=True)
+                    case.fill = PatternFill("solid", fgColor="DDE5F0")
+                    case.alignment = Alignment(vertical="center", wrap_text=True)
+        if rangs:
+            ws.freeze_panes = "A2"
+            ws.auto_filter.ref = ws.dimensions
+            for j in range(1, max(len(r) for r in rangs) + 1):
+                largeur = max(len(texte_brut(r[j - 1])) if j <= len(r) else 0 for r in rangs)
+                ws.column_dimensions[get_column_letter(j)].width = min(50, max(10, largeur + 2))
+    if not wb.worksheets:
+        wb.create_sheet("Feuille1")
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+def creer_pptx(texte):
+    from pptx import Presentation
+    from pptx.util import Inches, Pt
+
+    diapos, courante = [], None
+    for genre, niveau, contenu in blocs_markdown(texte):
+        if genre == "titre" and niveau == 1 and not diapos:
+            courante = {"type": "titre", "titre": contenu, "lignes": [], "tableau": None, "notes": ""}
+            diapos.append(courante)
+        elif genre == "titre":
+            courante = {"type": "contenu", "titre": contenu, "lignes": [], "tableau": None, "notes": ""}
+            diapos.append(courante)
+        else:
+            if courante is None:
+                courante = {"type": "contenu", "titre": "", "lignes": [], "tableau": None, "notes": ""}
+                diapos.append(courante)
+            if genre == "para" and re.match(r"notes?\s*:", contenu, re.I):
+                courante["notes"] += contenu.split(":", 1)[1].strip() + "\n"
+            elif genre == "tableau":
+                courante["tableau"] = contenu
+            elif genre in ("puce", "numero", "para", "citation"):
+                courante["lignes"].append((niveau if genre != "para" else 0, contenu))
+            elif genre == "code":
+                courante["lignes"] += [(0, f"`{l}`") for l in contenu.split("\n") if l.strip()]
+
+    pres = Presentation()
+    pres.slide_width, pres.slide_height = Inches(13.333), Inches(7.5)
+
+    def remplir(p, txt, taille=None):
+        for t, gras, ital, code in morceaux_inline(txt):
+            r = p.add_run()
+            r.text = t
+            r.font.bold, r.font.italic = gras or None, ital or None
+            if code:
+                r.font.name = "Consolas"
+            if taille:
+                r.font.size = Pt(taille)
+
+    for d in diapos:
+        if d["type"] == "titre":
+            s = pres.slides.add_slide(pres.slide_layouts[0])
+            remplir(s.shapes.title.text_frame.paragraphs[0], d["titre"])
+            if d["lignes"]:
+                tf = s.placeholders[1].text_frame
+                for k, (_, l) in enumerate(d["lignes"]):
+                    remplir(tf.paragraphs[0] if k == 0 else tf.add_paragraph(), l)
+        else:
+            s = pres.slides.add_slide(pres.slide_layouts[5 if d["tableau"] and not d["lignes"] else 1])
+            remplir(s.shapes.title.text_frame.paragraphs[0], d["titre"])
+            haut = Inches(1.6)
+            if len(s.placeholders) > 1:
+                corps = s.placeholders[1]
+                corps.left, corps.top, corps.width = Inches(0.6), Inches(1.6), Inches(12.1)
+                if d["tableau"]:
+                    corps.height = Inches(0.45 * len(d["lignes"]) + 0.3)
+                    haut = corps.top + corps.height + Inches(0.2)
+                tf = corps.text_frame
+                n = len(d["lignes"])
+                taille = 24 if n <= 5 else 20 if n <= 8 else 16
+                for k, (niv, l) in enumerate(d["lignes"]):
+                    p = tf.paragraphs[0] if k == 0 else tf.add_paragraph()
+                    p.level = min(niv, 4)
+                    remplir(p, l, taille - 2 * min(niv, 2))
+            if d["tableau"]:
+                rangs = d["tableau"]
+                nb_col = max(len(r) for r in rangs)
+                forme = s.shapes.add_table(len(rangs), nb_col, Inches(0.6), haut, Inches(12.1),
+                                           Inches(0.4) * len(rangs))
+                taille = 16 if len(rangs) <= 8 else 12
+                for i, rang in enumerate(rangs):
+                    for j, cel in enumerate(rang):
+                        p = forme.table.cell(i, j).text_frame.paragraphs[0]
+                        remplir(p, cel, taille)
+        if d["notes"].strip():
+            s.notes_slide.notes_text_frame.text = d["notes"].strip()
+    buf = io.BytesIO()
+    pres.save(buf)
+    return buf.getvalue()
+
+
+# ---------------------------------------------------------------------------
+# Analyse de données : le modèle écrit du Python, exécuté à part et sous surveillance
+# ---------------------------------------------------------------------------
+EXTENSIONS_DONNEES = (".csv", ".xlsx", ".xlsm", ".xls", ".ods")
+BLOC_ANALYSE = re.compile(r"```analyse[ \t]*\n(.*?)\n```", re.S)
+MAX_TOURS_ANALYSE = 3           # nombre maximal d'exécutions de code par réponse
+DELAI_ANALYSE = 60              # secondes avant d'arrêter un code trop long
+ANALYSES = DOSSIER / "analyses"  # dossiers de travail temporaires
+CONFIG_GRAPHIQUES = DOSSIER / "matplotlib"
+
+# Script lancé dans un processus Python séparé. Il charge les bibliothèques, puis installe un
+# « audit hook » qui refuse : l'écriture, la suppression et la lecture de fichiers hors du dossier
+# de travail (sauf Python et les polices), le réseau, le lancement de programmes, le registre, ctypes.
+EXECUTEUR = r'''
+import ast, os, sys, traceback, warnings
+sys.stdout.reconfigure(encoding="utf-8")
+sys.stderr.reconfigure(encoding="utf-8")
+dossier = os.path.realpath(sys.argv[1])
+os.chdir(dossier)
+warnings.filterwarnings("ignore")
+import numpy as np
+import pandas as pd
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import openpyxl
+pd.set_option("display.max_rows", 60)
+pd.set_option("display.max_columns", 30)
+pd.set_option("display.width", 200)
+plt.rcParams.update({"figure.figsize": (8, 4.5), "figure.dpi": 110, "axes.grid": True, "grid.alpha": 0.3})
+code = open("analyse.py", encoding="utf-8").read()
+arbre = ast.parse(code)
+
+LECTURE_OK = [dossier] + [os.path.realpath(p) for p in {sys.prefix, sys.base_prefix, sys.exec_prefix,
+              os.environ.get("MPLCONFIGDIR", dossier), os.path.join(os.environ.get("SYSTEMROOT", "C:\\Windows"), "Fonts")}]
+INTERDITS = ("subprocess.", "os.system", "os.exec", "os.spawn", "os.posix_spawn", "os.startfile", "os.kill",
+             "socket.", "ctypes.", "winreg.", "urllib.", "http.", "ftplib.", "smtplib.", "webbrowser.",
+             "_winapi.", "msvcrt.", "os.putenv", "os.unsetenv", "sys.addaudithook")
+MODIFS = ("os.remove", "os.rmdir", "os.rename", "os.replace", "os.mkdir", "os.chmod", "os.symlink", "os.link",
+          "os.truncate", "os.utime", "shutil.rmtree", "shutil.move")
+
+
+def chemin(p):
+    try:
+        return os.path.realpath(os.fsdecode(os.fspath(p)))
+    except Exception:
+        return None
+
+
+def sous(p, racines):
+    return p is not None and any(p == r or p.startswith(r + os.sep) for r in racines)
+
+
+def garde(evenement, args):
+    if evenement == "open":
+        cible, mode, flags = (list(args) + [None, None, None])[:3]
+        if isinstance(cible, int):
+            return
+        ecrit = (isinstance(mode, str) and any(c in mode for c in "wax+")) or (
+            isinstance(flags, int) and flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_APPEND | os.O_TRUNC))
+        if not sous(chemin(cible), [dossier] if ecrit else LECTURE_OK):
+            raise PermissionError(f"accès interdit pendant l'analyse : {cible}")
+    elif evenement in ("os.listdir", "os.scandir", "os.chdir"):
+        if args and args[0] is not None and not isinstance(args[0], int) and not sous(chemin(args[0]), LECTURE_OK):
+            raise PermissionError(f"accès interdit pendant l'analyse : {args[0]}")
+    elif evenement in MODIFS or evenement in ("shutil.copyfile", "shutil.copytree"):
+        cibles = args[1:2] if evenement.startswith("shutil.copy") else args
+        for a in cibles:
+            if isinstance(a, (str, bytes, os.PathLike)) and not sous(chemin(a), [dossier]):
+                raise PermissionError(f"modification interdite hors du dossier d'analyse : {a}")
+    elif evenement.startswith(INTERDITS):
+        raise PermissionError(f"action interdite pendant l'analyse : {evenement}")
+
+
+dernier = arbre.body.pop() if arbre.body and isinstance(arbre.body[-1], ast.Expr) else None
+env = {"__name__": "__main__", "pd": pd, "np": np, "plt": plt}
+sys.addaudithook(garde)
+try:
+    exec(compile(arbre, "analyse.py", "exec"), env)
+    if dernier is not None:  # comme dans un notebook : la dernière expression est affichée
+        valeur = eval(compile(ast.Expression(dernier.value), "analyse.py", "eval"), env)
+        if valeur is not None and not type(valeur).__module__.startswith("matplotlib"):
+            print(valeur)
+except BaseException as e:
+    # Erreur courte : seulement les lignes du code analysé, puis le message d'erreur
+    tb = traceback.TracebackException.from_exception(e)
+    lignes = ["Erreur :"] + [f"  ligne {f.lineno} : {f.line}" for f in tb.stack if f.filename == "analyse.py"]
+    sys.stdout.flush()
+    print("\n".join(lignes) + "\n" + "".join(tb.format_exception_only()).strip(), file=sys.stderr)
+    sys.exit(1)
+finally:
+    for i, num in enumerate(plt.get_fignums(), 1):
+        plt.figure(num).savefig(f"_figure_{i}.png", bbox_inches="tight")
+'''
+
+
+def executer_analyse(code, donnees):
+    """Exécute le code dans un dossier de travail contenant une copie des fichiers de données.
+    Renvoie {"sortie", "erreur", "figures": [chemins], "fichiers": [{"nom", "chemin"}]}."""
+    import shutil
+    import subprocess
+    import sys
+    travail = ANALYSES / uuid.uuid4().hex
+    travail.mkdir(parents=True)
+    CONFIG_GRAPHIQUES.mkdir(parents=True, exist_ok=True)
+    try:
+        for d in donnees:
+            if Path(d["chemin"]).exists():
+                shutil.copy(d["chemin"], travail / d["nom"])
+        entrees = {p.name for p in travail.iterdir()}
+        (travail / "analyse.py").write_text(code, encoding="utf-8")
+        (travail / "_executeur.py").write_text(EXECUTEUR, encoding="utf-8")
+        env = {"SYSTEMROOT": os.environ.get("SYSTEMROOT", r"C:\Windows"), "PYTHONIOENCODING": "utf-8",
+               "MPLCONFIGDIR": str(CONFIG_GRAPHIQUES), "TEMP": str(travail), "TMP": str(travail)}
+        try:
+            r = subprocess.run([sys.executable, "-I", str(travail / "_executeur.py"), str(travail)],
+                               cwd=travail, env=env, capture_output=True, timeout=DELAI_ANALYSE,
+                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            sortie = (r.stdout.decode("utf-8", "replace") + r.stderr.decode("utf-8", "replace"))
+            sortie = sortie.replace("\r\n", "\n").strip()
+            erreur = r.returncode != 0
+        except subprocess.TimeoutExpired:
+            sortie, erreur = f"Arrêt : le code a dépassé {DELAI_ANALYSE} secondes.", True
+        if len(sortie) > 20000:
+            sortie = sortie[:20000] + "\n[… sortie coupée]"
+        figures, fichiers = [], []
+        for p in sorted(travail.iterdir()):
+            if p.name in entrees or p.name in ("analyse.py", "_executeur.py") or not p.is_file():
+                continue
+            if re.fullmatch(r"_figure_\d+\.png", p.name):
+                cible = FICHIERS / f"{uuid.uuid4().hex}.png"
+                shutil.copy(p, cible)
+                figures.append(str(cible))
+            else:
+                dossier = FICHIERS / uuid.uuid4().hex
+                dossier.mkdir(parents=True)
+                shutil.copy(p, dossier / p.name)
+                fichiers.append({"nom": p.name, "chemin": str(dossier / p.name)})
+        return {"sortie": sortie, "erreur": erreur, "figures": figures, "fichiers": fichiers}
+    finally:
+        shutil.rmtree(travail, ignore_errors=True)
+
+
+def consignes_analyse(donnees):
+    noms = "\n".join(f"- {d['nom']}" for d in donnees)
+    return f"""\
+Analyse de données : tu peux exécuter du Python sur ces fichiers, présents dans le dossier courant :
+{noms}
+Pour tout calcul, filtre, statistique ou graphique sur ces données, n'estime jamais de tête : écris un bloc
+```analyse
+<code Python>
+```
+puis ARRÊTE-TOI : l'application exécute le code et te renvoie sa sortie ; ensuite seulement, rédige ta réponse \
+en t'appuyant sur les résultats réels. Un seul bloc à la fois ; si le code échoue, corrige-le dans un nouveau bloc.
+- pandas (pd), numpy (np) et matplotlib.pyplot (plt) sont déjà importés ; lis les fichiers avec pd.read_excel(nom, \
+sheet_name=…) ou pd.read_csv(nom, sep=None, engine="python"). Commence par regarder les colonnes si tu ne les connais pas.
+- Affiche les résultats avec print() (ou en dernière ligne, comme dans un notebook).
+- Les graphiques matplotlib sont montrés automatiquement à l'utilisateur : titres et axes en français, pas de plt.show().
+- Pour remettre un fichier à l'utilisateur (tableau nettoyé, résultats…), enregistre-le dans le dossier courant \
+(ex. df.to_excel("resultats.xlsx", index=False)) : il pourra le télécharger. Dans ce cas, n'écris pas en plus \
+de bloc ~~~fichier pour le même contenu.
+- Pas d'accès à internet ni aux autres fichiers de l'ordinateur ; {DELAI_ANALYSE} secondes maximum."""
+
+
+def resultats_analyse(etapes):
+    """Code et sorties des analyses, gardés dans l'historique pour que le modèle s'en souvienne ensuite."""
+    if not etapes:
+        return ""
+    return "\n\n[Analyses exécutées pour cette réponse]\n" + "\n".join(
+        f"```python\n{e['code']}\n```\nSortie :\n```\n{e['sortie'][:3000]}\n```" for e in etapes)
+
+
+def retour_analyse(res):
+    morceaux = ["Résultat de l'exécution du code :", "```", res["sortie"][:8000] or "(aucune sortie)", "```"]
+    if res["figures"]:
+        morceaux.append(f"{len(res['figures'])} graphique(s) affiché(s) à l'utilisateur.")
+    if res["fichiers"]:
+        morceaux.append("Fichiers proposés au téléchargement : " + ", ".join(f["nom"] for f in res["fichiers"]))
+    morceaux.append("Le code a échoué : corrige-le dans un nouveau bloc ```analyse." if res["erreur"] else
+                    "Rédige maintenant ta réponse à partir de ces résultats, sans inventer de chiffres "
+                    "(ou écris un nouveau bloc ```analyse si un calcul supplémentaire est nécessaire).")
+    return "\n".join(morceaux)
+
+
+def afficher_etape(etape, cle):
+    """Une exécution de code : code et sortie repliés, graphiques et fichiers visibles."""
+    titre = "Analyse : code exécuté" + (" (erreur)" if etape["erreur"] else "")
+    with st.expander(titre, icon=":material/error:" if etape["erreur"] else ":material/code:"):
+        st.code(etape["code"], language="python")
+        st.code(etape["sortie"] or "(aucune sortie)", language="text")
+    for k, chemin in enumerate(etape["figures"]):
+        if Path(chemin).exists():
+            st.image(chemin, alt="Graphique produit par l'analyse des données")
+    for k, f in enumerate(etape["fichiers"]):
+        if Path(f["chemin"]).exists():
+            st.download_button(f["nom"], Path(f["chemin"]).read_bytes(), file_name=f["nom"],
+                               icon=":material/download:", on_click="ignore", key=f"ana_{cle}_{k}")
+
+
+@st.cache_data(max_entries=200, show_spinner=False)
+def fabriquer_fichier(genre, contenu):
+    return {"word": creer_docx, "excel": creer_xlsx, "powerpoint": creer_pptx}[genre](contenu)
+
+
+def nom_fichier(nom, genre):
+    ext = TYPES_FICHIER[genre][0]
+    nom = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "-", nom).strip(" .") or "document"
+    return nom if nom.lower().endswith(ext) else re.sub(r"\.\w{2,4}$", "", nom) + ext
+
+
+# ---------------------------------------------------------------------------
+# Aperçu à côté du chat (pages HTML, images SVG, schémas Mermaid, fichiers créés)
+# ---------------------------------------------------------------------------
+BLOC_APERCU = re.compile(r"```(html|svg|mermaid)[ \t]*\n(.*?)\n```[ \t]*(?=\n|$)", re.S | re.I)
+BLOC_EN_COURS = re.compile(r"^(?:```(?:html|svg|mermaid)|~~~fichier:(?:word|excel|powerpoint))\b.*$", re.M | re.I)
+TYPES_APERCU = {  # libellé, icône, extension, type MIME
+    "html": ("Page", "web", ".html", "text/html"),
+    "svg": ("Image SVG", "image", ".svg", "image/svg+xml"),
+    "mermaid": ("Schéma", "account_tree", ".mmd", "text/plain"),
+}
+HAUTEUR_APERCU = 580
+CDN = "https://cdn.jsdelivr.net"
+# La page ne peut rien envoyer sur internet : seules les bibliothèques du CDN se chargent.
+CSP_APERCU = (f"default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' {CDN}; style-src 'unsafe-inline' {CDN}; "
+              f"font-src data: {CDN}; img-src data: blob:; media-src data: blob:; connect-src 'none'; "
+              "form-action 'none'; frame-src 'none'; worker-src blob:")
+CONSIGNES_APERCU = f"""\
+Aperçu : quand l'utilisateur demande une page web, une maquette, un petit outil interactif (calculateur, quiz, jeu…), \
+une visualisation, une illustration ou un schéma (organigramme, processus, frise, carte mentale, diagramme de Gantt…), \
+écris-le dans UN seul bloc ; l'application l'affiche dans un panneau à côté de la conversation :
+- ```html : page complète avec <title>, CSS et JavaScript dans le même fichier. Bibliothèques uniquement depuis \
+{CDN} (Chart.js, D3…). Ni image externe, ni appel réseau, ni formulaire envoyé : la page est hors ligne.
+- ```svg : image vectorielle avec un attribut viewBox.
+- ```mermaid : schéma Mermaid (flowchart, sequenceDiagram, gantt, mindmap, timeline, pie…). Mets les libellés \
+contenant des espaces ou des accents entre guillemets : A["Mon libellé"].
+Pour modifier un aperçu, réécris le bloc en entier. Hors du bloc, une ou deux phrases suffisent ; ne recopie pas le code."""
+
+
+def titre_apercu(genre, code):
+    if genre == "mermaid":
+        m = re.search(r"^\s*title:?\s+(.+)$", code, re.M | re.I)
+    else:
+        m = re.search(r"<title[^>]*>(.*?)</title>", code, re.S | re.I)
+    titre = html_lib.unescape(re.sub(r"<[^>]+>|\s+", " ", m.group(1))).strip(" \"'") if m else ""
+    return titre[:80] or TYPES_APERCU[genre][0]
+
+
+def page_apercu(genre, code):
+    """Document HTML complet, avec une politique de sécurité qui l'empêche d'envoyer des données."""
+    # Fond blanc par défaut (le panneau est sombre en thème sombre) ; le style de la page passe après.
+    meta = (f'<meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="{CSP_APERCU}">'
+            '<style>html{background:#fff;color:#1f1f1f;font-family:system-ui,sans-serif}</style>')
+    if genre == "html":
+        if m := (re.search(r"<head\b[^>]*>", code, re.I) or re.search(r"<html\b[^>]*>", code, re.I)):
+            return code[:m.end()] + meta + code[m.end():]
+        return f"<!doctype html><html><head>{meta}</head><body>{code}</body></html>"
+    style = ("<style>body{margin:0;padding:16px;font-family:system-ui,sans-serif;display:flex;flex-direction:column;"
+             "align-items:center}svg{max-width:100%;height:auto}.mermaid{margin:0}#erreur{color:#b3261e;white-space:pre-wrap}</style>")
+    if genre == "svg":
+        corps = code
+    else:
+        # Le code reste caché pendant le chargement de Mermaid (quelques secondes la première fois)
+        corps = f"""<div id="erreur" style="color:#666">Chargement du schéma…</div>
+<pre class="mermaid" style="visibility:hidden">{html_lib.escape(code)}</pre>
+<script src="{CDN}/npm/mermaid@11/dist/mermaid.min.js"></script>
+<script>
+const erreur = document.getElementById("erreur"), schema = document.querySelector(".mermaid");
+if (!window.mermaid) {{
+  erreur.textContent = "Impossible de charger Mermaid : vérifie la connexion internet.";
+  schema.style.visibility = "visible";
+}} else {{
+  mermaid.initialize({{ startOnLoad: false, securityLevel: "strict", theme: "default" }});
+  mermaid.run({{ querySelector: ".mermaid", suppressErrors: false }})
+    .then(() => erreur.remove())
+    .catch(e => {{ erreur.style.color = "#b3261e"; erreur.textContent = "Schéma invalide : " + (e.message || e); }})
+    .finally(() => schema.style.visibility = "visible");
+}}
+</script>"""
+    return f"<!doctype html><html><head>{meta}{style}</head><body>{corps}</body></html>"
+
+
+def elements_reponse(texte):
+    """Découpe une réponse en morceaux : ("texte", md), ("fichier", genre, nom, contenu, k), ("apercu", genre, code, k)."""
+    morceaux, k = [], 0
+    def avec_apercus(segment):
+        nonlocal k
+        debut = 0
+        for m in BLOC_APERCU.finditer(segment):
+            morceaux.append(("texte", segment[debut:m.start()]))
+            morceaux.append(("apercu", m.group(1).lower(), m.group(2), k))
+            k, debut = k + 1, m.end()
+        morceaux.append(("texte", segment[debut:]))
+    debut = 0
+    for m in BLOC_FICHIER.finditer(texte):
+        avec_apercus(texte[debut:m.start()])
+        genre = m.group(1).lower()
+        morceaux.append(("fichier", genre, nom_fichier(m.group(2), genre), m.group(3), k))
+        k, debut = k + 1, m.end()
+    avec_apercus(texte[debut:])
+    return [m for m in morceaux if m[0] != "texte" or m[1].strip()]
+
+
+def texte_en_cours(texte):
+    """Pendant l'écriture, remplace le code des aperçus et des fichiers par une ligne courte."""
+    texte = BLOC_FICHIER.sub(lambda m: f"\n\n*Fichier : {nom_fichier(m.group(2), m.group(1).lower())}*\n\n", texte)
+    texte = BLOC_APERCU.sub(lambda m: f"\n\n*Aperçu : {titre_apercu(m.group(1).lower(), m.group(2))}*\n\n", texte)
+    if m := BLOC_EN_COURS.search(texte):
+        n = texte.count("\n", m.end())
+        quoi = "du fichier" if m.group(0).startswith("~") else "de l'aperçu"
+        texte = texte[:m.start()] + f"\n\n*Écriture {quoi}… ({n} ligne{'s' if n > 1 else ''})*"
+    return texte
+
+
+def element_apercu(morceau, cle):
+    """Ce que le panneau affiche pour un morceau de réponse."""
+    if morceau[0] == "apercu":
+        return {"genre": morceau[1], "code": morceau[2], "titre": titre_apercu(morceau[1], morceau[2]), "cle": cle}
+    return {"genre": morceau[1], "code": morceau[3], "titre": morceau[2], "cle": cle}
+
+
+def ouvrir_apercu(element):
+    st.session_state.apercu = dict(element, conv=st.session_state.get("conv_id"))
+
+
+def fermer_apercu():
+    st.session_state.pop("apercu", None)
+
+
+def bouton_apercu(element):
+    ouvert = (st.session_state.get("apercu") or {}).get("cle") == element["cle"]
+    if ouvert:
+        st.button("Fermer", icon=":material/close_fullscreen:", key=f"ap_{element['cle']}", on_click=fermer_apercu,
+                  help="Fermer le panneau d'aperçu")
+    else:
+        st.button("Ouvrir", icon=":material/open_in_full:", key=f"ap_{element['cle']}", on_click=ouvrir_apercu,
+                  args=(element,), help="Afficher à côté de la conversation")
+
+
+def afficher_reponse(texte, cle):
+    """Affiche une réponse : fichiers et aperçus deviennent des cartes (téléchargement, ouverture à côté)."""
+    for morceau in elements_reponse(texte):
+        if morceau[0] == "texte":
+            st.markdown(morceau[1])
+            continue
+        element = element_apercu(morceau, f"{cle}_{morceau[-1]}")
+        with st.container(border=True, horizontal=True, vertical_alignment="center"):
+            if morceau[0] == "fichier":
+                genre, nom, contenu = morceau[1:4]
+                _, mime, icone = TYPES_FICHIER[genre]
+                try:
+                    data = fabriquer_fichier(genre, contenu)
+                except Exception as e:
+                    st.error(f"Impossible de créer « {nom} » : {e}")
+                    continue
+                st.markdown(f":material/{icone}: **{nom}**", width="stretch")
+                bouton_apercu(element)
+                st.download_button("Télécharger", data, file_name=nom, mime=mime, icon=":material/download:",
+                                   type="primary", on_click="ignore", key=f"dl_{element['cle']}")
+            else:
+                libelle, icone = TYPES_APERCU[element["genre"]][:2]
+                st.markdown(f":material/{icone}: **{element['titre']}**  \n"
+                            f":gray[{libelle} · {element['code'].count(chr(10)) + 1} lignes]", width="stretch")
+                bouton_apercu(element)
+
+
+def afficher_apercu(apercu):
+    """Panneau à droite du chat."""
+    genre, code, titre = apercu["genre"], apercu["code"], apercu["titre"]
+    est_fichier = genre in TYPES_FICHIER
+    icone = TYPES_FICHIER[genre][2] if est_fichier else TYPES_APERCU[genre][1]
+    nom = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "-", titre).strip(" .") or "apercu"
+    page = None if est_fichier else page_apercu(genre, code)
+    with st.container(horizontal=True, vertical_alignment="center", gap="small"):
+        st.markdown(f"**:material/{icone}: {titre}**", width="stretch")
+        vue = "Aperçu"
+        if est_fichier:
+            _, mime, _ = TYPES_FICHIER[genre]
+            st.download_button(":material/download:", fabriquer_fichier(genre, code), file_name=nom, mime=mime,
+                               help="Télécharger", on_click="ignore", key="dl_apercu", type="tertiary")
+        else:
+            vue = st.segmented_control("Vue", ["Aperçu", "Code"], default="Aperçu", key=f"vue_{apercu['cle']}",
+                                       label_visibility="collapsed") or "Aperçu"
+            _, _, ext, mime = TYPES_APERCU[genre]
+            if genre == "mermaid":  # la page HTML s'ouvre dans n'importe quel navigateur, le code dans Mermaid
+                st.download_button(":material/download:", page, file_name=nom + ".html", mime="text/html",
+                                   help="Télécharger le schéma (page HTML)", on_click="ignore", key="dl_apercu",
+                                   type="tertiary")
+            else:
+                st.download_button(":material/download:", code, file_name=nom + ext, mime=mime,
+                                   help="Télécharger", on_click="ignore", key="dl_apercu", type="tertiary")
+        st.button(":material/close:", help="Fermer l'aperçu", on_click=fermer_apercu, key="fermer_apercu",
+                  type="tertiary")
+    if est_fichier:
+        with st.container(height=HAUTEUR_APERCU, border=True):
+            if genre == "excel":
+                st.caption("Formules affichées telles quelles : elles sont calculées à l'ouverture dans Excel.")
+            st.markdown(code)
+    elif vue == "Code":
+        st.code(code, language={"html": "html", "svg": "xml"}.get(genre), height=HAUTEUR_APERCU)
+    else:
+        st.iframe("data:text/html;charset=utf-8;base64," + base64.b64encode(page.encode()).decode(),
+                  height=HAUTEUR_APERCU, alt=titre)
 
 
 # ---------------------------------------------------------------------------
@@ -748,16 +1966,78 @@ def export_docx(titre, messages):
 # ---------------------------------------------------------------------------
 @st.dialog("Mémoire et consignes", width="large")
 def fenetre_memoire(con):
-    st.caption("Ces informations sont ajoutées au début de chaque conversation. "
-               "Tu peux aussi écrire « souviens-toi que… » dans le chat.")
-    profil = st.text_area("Ce que l'assistant sait de toi", reglage(con, "profil"), height=180,
-                          placeholder="Ex. : Enseignant-chercheur, chef de département…")
+    st.caption("Ces informations sont ajoutées au début de chaque conversation. Tu peux aussi écrire "
+               "« souviens-toi que… » ou « oublie que… » dans le chat.")
+    auto = st.toggle("Mémoire automatique", value=reglage(con, "memoire_auto", "1") == "1",
+                     help="Après chaque message, l'assistant retient de lui-même les faits durables que tu donnes "
+                          "sur toi (métier, projets, préférences…). Une notification indique ce qui change. "
+                          "Rien n'est retenu des documents, du web, ni les données sensibles.")
+    profil = st.text_area("Ce que l'assistant sait de toi (une information par ligne)", reglage(con, "profil"),
+                          height=220, placeholder="- Enseignant-chercheur, chef de département.\n"
+                                                  "- Préfère des réponses courtes.")
     consignes = st.text_area("Consignes permanentes", reglage(con, "consignes"), height=120,
                              placeholder="Ex. : Réponds de façon concise, sans listes inutiles.")
     if st.button("Enregistrer", type="primary"):
         set_reglage(con, "profil", profil)
         set_reglage(con, "consignes", consignes)
+        set_reglage(con, "memoire_auto", "1" if auto else "0")
         st.rerun()
+
+
+@st.dialog("Styles de réponse", width="large")
+def fenetre_styles(con, client, cat):
+    perso = styles_perso(con)
+
+    def enregistrer():
+        set_reglage(con, "styles_perso", json.dumps(perso, ensure_ascii=False))
+
+    st.caption("Un style règle la forme des réponses : longueur, ton, registre. Il s'applique à toutes les "
+               "conversations tant qu'il est choisi dans la barre latérale.")
+    with st.expander("Styles fournis"):
+        for nom, consignes in STYLES.items():
+            if consignes:
+                st.markdown(f"**{nom}** — {consignes}")
+    for k, s in enumerate(perso):
+        with st.expander(f"✨ {s['nom']}"):
+            txt = st.text_area("Consignes", s["consignes"], key=f"style_txt_{k}", height=150)
+            with st.container(horizontal=True):
+                if st.button("Enregistrer", key=f"style_ok_{k}", type="primary"):
+                    perso[k]["consignes"] = txt.strip()
+                    enregistrer()
+                    st.rerun()
+                if st.button("Supprimer", key=f"style_del_{k}", icon=":material/delete:"):
+                    del perso[k]
+                    enregistrer()
+                    st.rerun()
+
+    st.markdown("**Nouveau style**")
+    nom = st.text_input("Nom", key="style_nom", placeholder="Ex. : Note au directeur")
+    with st.expander("Partir d'un exemple de texte : l'IA en déduit le style"):
+        exemple = st.text_area("Colle un texte écrit comme tu le souhaites (une note, un mail…)", key="style_exemple",
+                               height=150)
+        if st.button("Analyser l'exemple", icon=":material/auto_awesome:"):
+            if exemple.strip():
+                with st.spinner("Analyse du style…"):
+                    try:
+                        st.session_state.style_consignes = decrire_style(client, cat, exemple)
+                    except Exception as e:
+                        st.error(f"Analyse impossible : {e}")
+                st.rerun(scope="fragment")
+    consignes = st.text_area("Consignes", key="style_consignes", height=170,
+                             placeholder="Ex. : Phrases courtes. Vouvoiement. Commence par la conclusion, "
+                                         "puis les détails en puces.")
+    if st.button("Créer le style", type="primary", icon=":material/add:"):
+        if not nom.strip() or not consignes.strip():
+            st.error("Donne un nom et des consignes.")
+        elif nom.strip() in tous_styles(con):
+            st.error("Ce nom existe déjà.")
+        else:
+            perso.append({"nom": nom.strip(), "consignes": consignes.strip()})
+            enregistrer()
+            set_reglage(con, "style", nom.strip())  # le nouveau style est choisi tout de suite
+            for cle in ("style_nom", "style_exemple", "style_consignes"):
+                st.session_state.pop(cle, None)
+            st.rerun()
 
 
 @st.dialog("Résumé de la conversation", width="large")
@@ -823,7 +2103,7 @@ def fenetre_projet(con, client, cat, projet_id):
             con.execute("DELETE FROM documents WHERE id=?", (did,))
             con.commit()
             st.rerun()
-    ajouts = st.file_uploader("Ajouter des documents", type=["pdf", "txt", "md", "docx", "csv"],
+    ajouts = st.file_uploader("Ajouter des documents", type=TYPES_DOCUMENTS,
                               accept_multiple_files=True)
     if ajouts and st.button("Indexer"):
         statut = st.status("Indexation…")
@@ -852,111 +2132,250 @@ def fenetre_projet(con, client, cat, projet_id):
 # ---------------------------------------------------------------------------
 # Traitement d'un message
 # ---------------------------------------------------------------------------
-def traiter(con, client, cat, conv_id, projet, choix_modele, web, texte, contenu, images, affichage, historique):
-    """Génère et enregistre la réponse. `contenu` = texte + contenu des fichiers ; `images` = chemins."""
+def ajouter_toast(message):
+    """Notification affichée au prochain affichage de la page (elle est rafraîchie après chaque réponse)."""
+    st.session_state.toast = (st.session_state.get("toast", "") + "  \n" + message).strip()
+
+
+def modifier_message(message_id):
+    st.session_state.edition = message_id
+
+
+def voir_version(con, conv_id, position, numero):
+    st.session_state.pop("edition", None)
+    fermer_apercu()
+    changer_version(con, conv_id, position, numero)
+
+
+def boutons_message(con, conv_id, m, position):
+    """Sous un message de l'utilisateur : modifier, et passer d'une version à l'autre."""
+    numeros = numeros_versions(con, conv_id, position)
+    with st.container(horizontal=True, gap="small", vertical_alignment="center"):
+        st.button(":material/edit:", help="Modifier ce message", key=f"edit_{m['id']}", type="tertiary",
+                  on_click=modifier_message, args=(m["id"],))
+        if numeros:
+            k = numeros.index(numero_actif(con, conv_id, position))
+            st.button(":material/chevron_left:", help="Version précédente", key=f"prec_{m['id']}", type="tertiary",
+                      disabled=k == 0, on_click=voir_version, args=(con, conv_id, position, numeros[k - 1]))
+            st.caption(f"{k + 1} / {len(numeros)}", width="content")
+            st.button(":material/chevron_right:", help="Version suivante", key=f"suiv_{m['id']}", type="tertiary",
+                      disabled=k == len(numeros) - 1, on_click=voir_version,
+                      args=(con, conv_id, position, numeros[min(k + 1, len(numeros) - 1)]))
+
+
+def formulaire_edition(m, suivants):
+    """Modification d'un message, à sa place dans la conversation."""
+    with st.form(f"edition_{m['id']}", border=False):
+        nouveau = st.text_area("Modifier ton message", m["affichage"], height=140, label_visibility="collapsed")
+        if suivants:
+            st.caption(f"La suite de la conversation ({suivants} message{'s' if suivants > 1 else ''}) sera "
+                       "remplacée par une nouvelle réponse. L'ancienne version restera consultable avec les flèches ‹ ›.")
+        with st.container(horizontal=True, gap="small"):
+            if st.form_submit_button("Envoyer", type="primary", icon=":material/send:"):
+                if nouveau.strip():
+                    st.session_state.pop("edition", None)
+                    st.session_state.action = ("modifier", m, nouveau.strip())
+                    st.rerun()
+            if st.form_submit_button("Annuler"):
+                st.session_state.pop("edition", None)
+                st.rerun()
+
+
+def traiter(con, client, cat, conv_id, projet, choix_modele, web, texte, contenu, images, affichage, historique,
+            donnees=(), temperature=0.4, style=None, profond=False):
+    """Génère et enregistre la réponse. `contenu` = texte + contenu des fichiers ; `images` = chemins ;
+    `donnees` = fichiers de données joints à ce message (analysables par du code)."""
+    donnees = list(donnees)
+    # Fichiers de données de toute la conversation (les plus récents gagnent en cas de nom identique)
+    par_nom = {d["nom"]: d for m in historique if m["role"] == "user" for d in m.get("donnees") or []}
+    par_nom.update({d["nom"]: d for d in donnees})
+    donnees_conv = list(par_nom.values())
     with st.chat_message("user"):
         st.markdown(affichage or "_(fichier joint)_")
         for chemin in images:
             st.image(chemin, width=320)
 
-    with st.chat_message("assistant"):
-        statut = st.status("Préparation…", expanded=False)
-        sources, contexte = [], ""
+    # Ce qui est déjà connu de la réponse, pour l'enregistrer si elle est interrompue
+    etat = {"texte": "", "raison": "", "modele": None, "motif": None, "sources": [], "analyse": []}
+    try:
+        with st.chat_message("assistant"):
+            statut = st.status("Préparation…", expanded=False)
+            sources, contexte = [], ""
 
-        if projet:
-            statut.update(label="Recherche dans les documents du projet…")
-            try:
-                extraits = chercher_dans_projet(con, client, projet[0], texte or contenu[:2000], cat)
-            except Exception as e:
-                extraits = []
-                st.warning(f"Recherche dans le projet impossible : {e}")
-            if extraits:
-                contexte += "\n\n### Extraits des documents du projet\n" + "\n\n".join(
-                    f"[{i}] ({x['titre']})\n{x['texte']}" for i, x in enumerate(extraits, 1))
-                sources += [{"titre": x["titre"], "url": ""} for x in extraits]
+            if projet:
+                statut.update(label="Recherche dans les documents du projet…")
+                try:
+                    extraits = chercher_dans_projet(con, client, projet[0], texte or contenu[:2000], cat)
+                except Exception as e:
+                    extraits = []
+                    st.warning(f"Recherche dans le projet impossible : {e}")
+                if extraits:
+                    contexte += "\n\n### Extraits des documents du projet\n" + "\n\n".join(
+                        f"[{i}] ({x['titre']})\n{x['texte']}" for i, x in enumerate(extraits, 1))
+                    sources += [{"titre": x["titre"], "url": ""} for x in extraits]
 
-        requete = None
-        if web:
-            statut.update(label="Recherche web utile ?")
-            requete = requete_web(client, texte or contenu[:300], historique, cat)
-        if requete:
-            statut.update(label=f"Recherche web : {requete}")
-            try:
-                pages = recherche_web(requete)
-            except Exception as e:
-                pages = []
-                st.warning(f"Recherche web impossible : {e}")
-            if pages:
-                debut = len(sources) + 1
-                contexte += "\n\n### Résultats de recherche web (requête : " + requete + ")\n" + "\n\n".join(
-                    f"[{debut + i}] {p['titre']} — {p['url']}\n{p['texte']}" for i, p in enumerate(pages))
-                sources += [{"titre": p["titre"], "url": p["url"]} for p in pages]
+            # Liens collés dans le message : leur contenu est ajouté à la question et enregistré avec
+            # elle (comme un fichier joint), pour pouvoir en reparler dans les messages suivants.
+            liens = [u for u in extraire_liens(texte) if f"[Contenu de la page {u}]" not in contenu]
+            liens_ok = True
+            if liens:
+                statut.update(label=f"Lecture de {len(liens)} lien(s)…")
+                for lien in lire_liens(client, cat, liens):
+                    if lien["texte"]:
+                        sources.append({"titre": lien["titre"], "url": lien["url"]})
+                        contenu += (f"\n\n[Contenu de la page {lien['url']}] [{len(sources)}] « {lien['titre']} »\n"
+                                    f"{lien['texte']}")
+                    else:
+                        liens_ok = False
+                        contenu += (f"\n\n[Lien non lu : {lien['url']} — {lien['erreur']}. "
+                                    "Signale-le à l'utilisateur au lieu d'inventer son contenu.]")
+                        ajouter_toast(f"Lien non lu : {lien['url']} ({lien['erreur']})")
 
-        # Choix du modèle
-        longueur = len(contenu) + len(contexte) + sum(len(m["contenu"] or "") for m in historique)
-        if choix_modele == "Automatique":
-            statut.update(label="Choix du modèle…")
-            modele, raison = router(client, texte, bool(images), cat, longueur > 6000 or bool(contexte))
-        else:
-            modele, raison = choix_modele, "choix manuel"
-        modele = modele_ocr(cat) if modele == MODELES["ocr"] else modele_ok(modele, cat)
+            requete = None
+            if web and not profond and not (liens and liens_ok):  # pas de recherche si les liens ont été lus
+                statut.update(label="Recherche web utile ?")
+                requete = requete_web(client, texte or contenu[:300], historique, cat)
+            if requete:
+                statut.update(label=f"Recherche web : {requete}")
+                try:
+                    pages = recherche_web(requete)
+                except Exception as e:
+                    pages = []
+                    st.warning(f"Recherche web impossible : {e}")
+                if pages:
+                    debut = len(sources) + 1
+                    contexte += "\n\n### Résultats de recherche web (requête : " + requete + ")\n" + "\n\n".join(
+                        f"[{debut + i}] {p['titre']} — {p['url']}\n{p['texte']}" for i, p in enumerate(pages))
+                    sources += [{"titre": p["titre"], "url": p["url"]} for p in pages]
 
-        raisonnement = ""
-        if images and (raison.endswith("OCR") or modele in CANDIDATS_OCR or cat.get(modele) == "image-to-text"):
-            statut.update(label=f"{modele} — {raison}", state="complete")
-            reponse = "\n\n".join(ocr_image(client, data_url(Path(c).read_bytes(), mime_de(c)), cat) for c in images)
-            st.markdown(reponse)
-        else:
-            messages = [{"role": "system", "content": prompt_systeme(con, projet)}]
-            messages += [{"role": m["role"], "content": m["contenu"]} for m in historique]
-            texte_envoye = (contenu or "Décris cette image.") + (
-                ("\n\n---\nInformations disponibles pour répondre :" + contexte) if contexte else "")
-            if images:
-                parts = [{"type": "text", "text": texte_envoye}]
-                parts += [{"type": "image_url", "image_url": {"url": data_url(Path(c).read_bytes(), mime_de(c))}}
-                          for c in images]
-                messages.append({"role": "user", "content": parts})
+            journal = ""
+            if profond:
+                statut.update(label="Recherche approfondie…", expanded=True)
+                titre_r, notes, journal = recherche_approfondie(client, cat, texte or contenu[:2000], historique,
+                                                                statut.markdown)
+                if notes:
+                    debut = len(sources) + 1
+                    contexte += "\n\n### Notes de recherche (une par source)\n" + "\n\n".join(
+                        f"[{debut + i}] {n['titre']} — {n['url']}\n{n['notes']}" for i, n in enumerate(notes))
+                    sources += [{"titre": n["titre"], "url": n["url"]} for n in notes]
+                else:
+                    contexte += ("\n\n(La recherche approfondie n'a trouvé aucune page utile : dis-le clairement "
+                                 "et réponds avec prudence.)")
+                statut.update(label=f"Rédaction du rapport à partir de {len(notes)} sources…", expanded=False)
+
+            # Choix du modèle
+            longueur = len(contenu) + len(contexte) + sum(len(m["contenu"] or "") for m in historique)
+            if profond and choix_modele == "Automatique":
+                modele, raison = MODELES["raisonnement"], "recherche approfondie"
+            elif choix_modele == "Automatique":
+                statut.update(label="Choix du modèle…")
+                modele, raison = router(client, texte, bool(images), cat,
+                                        longueur > 6000 or bool(contexte) or bool(donnees_conv))
             else:
-                messages.append({"role": "user", "content": texte_envoye})
-            complets = messages
-            messages, retires, tronque = ajuster_longueur(complets, modele)
-            resume = ""
-            if retires:
-                # Les messages retirés sont remplacés par le résumé de la conversation
-                resume, couvert = lire_resume(conv_id)
-                if couvert < historique[retires - 1]["id"]:
-                    statut.update(label="Résumé des anciens messages…")
-                    try:
-                        resume, couvert = resumer(client, cat, conv_id, conversation(con, conv_id)[1], historique)
-                    except Exception as e:
-                        st.warning(f"Résumé impossible : {e}")
-                if resume:
-                    complets = [dict(complets[0], content=complets[0]["content"] + (
-                        "\n\n## Résumé des échanges précédents de cette conversation\n"
-                        "(Les messages les plus anciens ne te sont plus transmis ; voici leur résumé.)\n" + resume))
-                    ] + complets[1:]
-                    messages, retires, tronque = ajuster_longueur(complets, modele)
-            # Affiché en notification : la page est rafraîchie juste après la réponse
-            notes = []
-            if retires:
-                notes.append(f"Conversation longue : les {retires} plus anciens messages "
-                             + ("sont remplacés par leur résumé." if resume else "n'ont pas été transmis au modèle."))
-            if tronque:
-                notes.append("Contenu trop long pour le modèle : seul le début a été transmis.")
-            if notes:
-                st.session_state.toast = " ".join(notes)
-            statut.update(label=f"{modele} — {raison}", state="complete")
-            try:
-                reponse, raisonnement = generer(client, modele, messages)
-            except Exception as e:
-                secours = modele_ok(MODELES["secours"], cat)
-                st.warning(f"Erreur avec {modele} ({e}). Nouvel essai avec {secours}.")
-                modele, raison = secours, "secours après erreur"
-                reponse, raisonnement = generer(client, modele, messages)
+                modele, raison = choix_modele, "choix manuel" + (" · recherche approfondie" if profond else "")
+            if style and style.get("consignes"):
+                raison += f" · style {style['nom']}"
+            modele = modele_ocr(cat) if modele == MODELES["ocr"] else modele_ok(modele, cat)
+            etat.update(modele=modele, motif=raison, sources=sources)
 
-    ajouter_message(con, conv_id, "user", contenu + "\n[image jointe]" * len(images), affichage, images=images)
-    ajouter_message(con, conv_id, "assistant", reponse, reponse, modele, raison,
-                    raisonnement=raisonnement or None, sources=sources)
+            raisonnement = ""
+            if images and (raison.endswith("OCR") or modele in CANDIDATS_OCR or cat.get(modele) == "image-to-text"):
+                statut.update(label=f"{modele} — {raison}", state="complete")
+                reponse = "\n\n".join(ocr_image(client, data_url(Path(c).read_bytes(), mime_de(c)), cat) for c in images)
+                st.markdown(reponse)
+            else:
+                systeme = prompt_systeme(con, projet, style)
+                if donnees_conv:
+                    systeme += "\n\n" + consignes_analyse(donnees_conv)
+                if profond:
+                    systeme += "\n\n" + CONSIGNES_RAPPORT
+                messages = [{"role": "system", "content": systeme}]
+                messages += [{"role": m["role"], "content": m["contenu"]} for m in historique]
+                texte_envoye = (contenu or "Décris cette image.") + (
+                    ("\n\n---\nInformations disponibles pour répondre :" + contexte) if contexte else "")
+                if images:
+                    parts = [{"type": "text", "text": texte_envoye}]
+                    parts += [{"type": "image_url", "image_url": {"url": data_url(Path(c).read_bytes(), mime_de(c))}}
+                              for c in images]
+                    messages.append({"role": "user", "content": parts})
+                else:
+                    messages.append({"role": "user", "content": texte_envoye})
+                complets = messages
+                messages, retires, tronque = ajuster_longueur(complets, modele)
+                resume = ""
+                if retires:
+                    # Les messages retirés sont remplacés par le résumé de la conversation
+                    resume, couvert = lire_resume(conv_id)
+                    if couvert < historique[retires - 1]["id"]:
+                        statut.update(label="Résumé des anciens messages…")
+                        try:
+                            resume, couvert = resumer(client, cat, conv_id, conversation(con, conv_id)[1], historique)
+                        except Exception as e:
+                            st.warning(f"Résumé impossible : {e}")
+                    if resume:
+                        complets = [dict(complets[0], content=complets[0]["content"] + (
+                            "\n\n## Résumé des échanges précédents de cette conversation\n"
+                            "(Les messages les plus anciens ne te sont plus transmis ; voici leur résumé.)\n" + resume))
+                        ] + complets[1:]
+                        messages, retires, tronque = ajuster_longueur(complets, modele)
+                # Affiché en notification : la page est rafraîchie juste après la réponse
+                notes = []
+                if retires:
+                    notes.append(f"Conversation longue : les {retires} plus anciens messages "
+                                 + ("sont remplacés par leur résumé." if resume else "n'ont pas été transmis au modèle."))
+                if tronque:
+                    notes.append("Contenu trop long pour le modèle : seul le début a été transmis.")
+                if notes:
+                    ajouter_toast(" ".join(notes))
+                statut.update(label=f"{modele} — {raison}", state="complete")
+                arret = BLOC_ANALYSE if donnees_conv else None
+                for tour in range(MAX_TOURS_ANALYSE + 1):
+                    try:
+                        reponse, raisonnement = generer(client, modele, messages, etat, arret, temperature)
+                    except Exception as e:
+                        secours = modele_ok(MODELES["secours"], cat)
+                        st.warning(f"Erreur avec {modele} ({e}). Nouvel essai avec {secours}.")
+                        modele, raison = secours, "secours après erreur"
+                        etat.update(modele=modele, motif=raison)
+                        reponse, raisonnement = generer(client, modele, messages, etat, arret, temperature)
+                    bloc = arret.search(reponse) if arret else None
+                    if not bloc:
+                        break
+                    if tour == MAX_TOURS_ANALYSE:  # trop d'essais : on n'exécute plus
+                        reponse = reponse[:bloc.start()] + "\n\n*(analyse arrêtée après "\
+                                  f"{MAX_TOURS_ANALYSE} exécutions)*"
+                        break
+                    with st.spinner("Exécution du code d'analyse…"):
+                        res = executer_analyse(bloc.group(1), donnees_conv)
+                    etape = {"intro": reponse[:bloc.start()].strip(), "code": bloc.group(1), **res}
+                    etat["analyse"].append(etape)
+                    afficher_etape(etape, f"direct_{tour}")
+                    messages = messages + [{"role": "assistant", "content": reponse[:bloc.end()]},
+                                           {"role": "user", "content": retour_analyse(res)}]
+    except BaseException as e:
+        # Bouton Stop (ou autre clic pendant la réponse), ou erreur : on garde la question
+        # et le début de réponse, qu'on peut relancer avec « Régénérer ».
+        note = "réponse interrompue" if not isinstance(e, Exception) else f"erreur : {e}"
+        partiel = (BLOC_ANALYSE.sub("", etat["texte"]) + f"\n\n*({note})*").strip()
+        ajouter_message(con, conv_id, "user", contenu + "\n[image jointe]" * len(images), affichage, images=images,
+                        donnees=donnees)
+        ajouter_message(con, conv_id, "assistant", partiel + resultats_analyse(etat["analyse"]), partiel,
+                        etat["modele"], etat["motif"], raisonnement=etat["raison"] or None, sources=etat["sources"],
+                        analyse=etat["analyse"])
+        if not historique:
+            renommer(con, conv_id, (texte or affichage or "Conversation")[:50])
+        raise
+
+    ajouter_message(con, conv_id, "user", contenu + "\n[image jointe]" * len(images), affichage, images=images,
+                    donnees=donnees)
+    id_reponse = ajouter_message(con, conv_id, "assistant", reponse + resultats_analyse(etat["analyse"]), reponse,
+                                 modele, raison, sources=sources, analyse=etat["analyse"],
+                                 raisonnement=(f"**Déroulé de la recherche**\n\n{journal}\n\n---\n\n" if journal else "")
+                                 + (raisonnement or "") or None)
+    # Le dernier aperçu de la réponse s'ouvre tout seul à côté du chat
+    apercus = [m for m in elements_reponse(reponse) if m[0] == "apercu"]
+    if apercus:
+        ouvrir_apercu(element_apercu(apercus[-1], f"{id_reponse}_{apercus[-1][-1]}"))
 
     # Titre automatique
     if not historique:
@@ -972,16 +2391,15 @@ def traiter(con, client, cat, conv_id, projet, choix_modele, web, texte, contenu
             pass
         renommer(con, conv_id, titre)
 
-    # Mémoire « souviens-toi »
-    if texte and MOTS_MEMOIRE.search(texte):
+    # Mémoire : « souviens-toi que… » / « oublie que… », ou automatique (faits durables sur l'utilisateur)
+    explicite = bool(texte and MOTS_MEMOIRE.search(texte))
+    if texte and (explicite or (reglage(con, "memoire_auto", "1") == "1" and len(texte.strip()) >= 20)):
         try:
-            souvenir = extraire_souvenir(client, texte, cat)
-            if souvenir:
-                profil = reglage(con, "profil").strip()
-                set_reglage(con, "profil", (profil + "\n" if profil else "") + "- " + souvenir)
-                st.session_state.toast = (st.session_state.get("toast", "") + f"  \nMémorisé : {souvenir}").strip()
+            changements = mettre_a_jour_memoire(con, client, cat, texte, reponse, explicite)
+            if changements:
+                ajouter_toast("🧠 Mémoire : " + " ; ".join(changements))
         except Exception:
-            pass
+            pass  # la mémoire ne doit jamais empêcher d'enregistrer la réponse
 
     # Résumé de la conversation, mis à jour en arrière-plan tous les RESUME_TOUS_LES messages
     tous = charger_messages(con, conv_id)
@@ -990,22 +2408,34 @@ def traiter(con, client, cat, conv_id, projet, choix_modele, web, texte, contenu
 
 
 def preparer(client, cat, texte, fichiers):
-    """Fichiers joints → (contenu, images, affichage)."""
-    contenu, images = texte, []
+    """Fichiers joints → (contenu, images, affichage, donnees). `donnees` : copies des CSV et tableurs,
+    gardées pour l'analyse par du code."""
+    contenu, images, donnees = texte, [], []
     statut = None
     for f in fichiers:
         data = f.getvalue()
         if (f.type or "").startswith("image/"):
             images.append(sauver_image(data, f.name))
         else:
+            if f.name.lower().endswith(EXTENSIONS_DONNEES):
+                dossier = FICHIERS / uuid.uuid4().hex
+                dossier.mkdir(parents=True)
+                nom = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "-", f.name)
+                (dossier / nom).write_bytes(data)
+                donnees.append({"nom": nom, "chemin": str(dossier / nom)})
             if statut is None:
                 statut = st.status("Lecture des fichiers…")
-            doc_txt, ocr = lire_fichier_texte(client, f.name, data, cat, statut)
-            contenu += f"\n\n[Contenu du fichier « {f.name} »{' (OCR)' if ocr else ''}]\n{doc_txt}"
+            try:
+                doc_txt, ocr = lire_fichier_texte(client, f.name, data, cat, statut)
+                contenu += f"\n\n[Contenu du fichier « {f.name} »{' (OCR)' if ocr else ''}]\n{doc_txt}"
+            except Exception as e:
+                statut.write(f"{f.name} : lecture impossible ({e})")
+                contenu += (f"\n\n[Fichier « {f.name} » illisible ({e}). "
+                            "Signale-le à l'utilisateur au lieu d'inventer son contenu.]")
     if statut:
         statut.update(state="complete")
     affichage = texte + "".join(f"\n\n📎 {f.name}" for f in fichiers if not (f.type or "").startswith("image/"))
-    return contenu, images, affichage
+    return contenu, images, affichage, donnees
 
 
 def transcrire(client, cat, audio):
@@ -1039,7 +2469,12 @@ def main():
     # ---------------- Barre latérale
     with st.sidebar:
         st.title("Albert Chat")
+        # Ordre d'affichage : réglages en haut, puis projets et conversations (la liste peut être longue).
+        haut = st.container()
+        st.divider()
+        bas = st.container()
 
+    with bas:
         projets = con.execute("SELECT id, nom, instructions FROM projets ORDER BY nom").fetchall()
         ids = [None] + [p[0] for p in projets]
         noms = {None: "— Sans projet —", **{p[0]: f"📁 {p[1]}" for p in projets}}
@@ -1058,144 +2493,192 @@ def main():
         if projet_id and c2.button("Gérer le projet", use_container_width=True):
             fenetre_projet(con, client, cat, projet_id)
 
-        if st.button("➕ Nouvelle conversation", use_container_width=True, type="primary"):
-            st.session_state.conv_id = nouvelle_conversation(con, projet_id)
-            st.rerun()
-
         recherche = st.text_input("🔍 Rechercher dans les conversations", "")
         convs = lister_conversations(con, projet_id, recherche.strip())
         if "conv_id" not in st.session_state or conversation(con, st.session_state.conv_id) is None:
             tous = lister_conversations(con, projet_id)
             st.session_state.conv_id = tous[0][0] if tous else nouvelle_conversation(con, projet_id)
-        with st.container(height=320, border=False):
-            for cid, titre, _ in convs:
-                actif = cid == st.session_state.conv_id
-                if st.button(("▸ " if actif else "") + titre, key=f"c{cid}", use_container_width=True):
-                    st.session_state.conv_id = cid
-                    st.session_state.pop("edition", None)
-                    st.rerun()
-            if recherche and not convs:
-                st.caption("Aucun résultat.")
+        for cid, titre, _ in convs:
+            actif = cid == st.session_state.conv_id
+            if st.button(("▸ " if actif else "") + titre, key=f"c{cid}", use_container_width=True):
+                st.session_state.conv_id = cid
+                st.session_state.pop("edition", None)
+                st.rerun()
+        if recherche and not convs:
+            st.caption("Aucun résultat.")
+        st.caption(f"Données enregistrées dans :\n{DOSSIER}")
 
-        st.divider()
+    with haut:
+        if st.button("➕ Nouvelle conversation", use_container_width=True, type="primary"):
+            st.session_state.conv_id = nouvelle_conversation(con, projet_id)
+            st.rerun()
         choix_modele = st.selectbox("Modèle", ["Automatique"] + (modeles_de_chat(cat) or list(MODELES.values())[:5]),
                                     help="« Automatique » choisit le modèle selon la demande.")
+        styles = tous_styles(con)
+        actuel = reglage(con, "style", "Normal")
+        actuel = actuel if actuel in styles else "Normal"
+        with st.container(horizontal=True, vertical_alignment="bottom", gap="small"):
+            nom_style = st.selectbox(
+                "Style", list(styles), index=list(styles).index(actuel),
+                format_func=lambda n: n if n in STYLES else f"✨ {n}",
+                help="La forme des réponses : " + " ; ".join(f"**{n}** : {d.lower()}" for n, d in DESCRIPTIONS_STYLES.items())
+                     + ". Le bouton à droite crée tes propres styles (✨).")
+            if st.button(":material/tune:", help="Créer ou modifier tes styles", key="gerer_styles"):
+                fenetre_styles(con, client, cat)
+        if nom_style != actuel:
+            set_reglage(con, "style", nom_style)
+        style = {"nom": nom_style, "consignes": styles[nom_style]}
         web = st.toggle("Recherche web", value=True,
                         help="L'IA cherche sur internet quand la question le demande (actualité, faits à vérifier…). "
                              "Ta requête sort alors des serveurs de l'État.")
-        if st.button("🧠 Mémoire et consignes", use_container_width=True):
-            fenetre_memoire(con)
+        if st.session_state.pop("couper_profond", False):  # se coupe après chaque recherche approfondie
+            st.session_state.profond = False
+        profond = st.toggle("Recherche approfondie", key="profond",
+                            help="Pour ta prochaine question : l'IA fait un plan, lance une quinzaine de recherches, "
+                                 "lit une vingtaine de pages et rédige un rapport sourcé (2 à 4 minutes). "
+                                 "L'interrupteur se coupe ensuite tout seul.")
 
         conv_id = st.session_state.conv_id
         conv = conversation(con, conv_id)
         messages = charger_messages(con, conv_id)
-        with st.expander("Cette conversation"):
-            with st.form("renommer", clear_on_submit=True):
-                t = st.text_input("Renommer")
-                if st.form_submit_button("Renommer") and t.strip():
-                    renommer(con, conv_id, t.strip())
-                    st.rerun()
+        c1, c2 = st.columns(2)
+        if c1.button("🧠 Mémoire", use_container_width=True, help="Mémoire et consignes permanentes"):
+            fenetre_memoire(con)
+        with c2.popover("⚙️ Gérer", use_container_width=True,
+                        help="Renommer, résumer, exporter ou supprimer cette conversation"):
+            t = st.text_input("Renommer", placeholder=conv[1], key=f"renommer_{conv_id}",
+                              help="Tape le nouveau titre puis Entrée")
+            if t.strip() and t.strip() != conv[1]:
+                renommer(con, conv_id, t.strip())
+                st.rerun()
             if messages:
                 if st.button("📝 Résumé", use_container_width=True):
                     fenetre_resume(client, cat, conv_id, conv[1], messages)
-                st.download_button("Exporter en Markdown", export_markdown(conv[1], messages),
-                                   file_name=f"{conv[1][:40]}.md", use_container_width=True)
-                st.download_button("Exporter en Word", export_docx(conv[1], messages),
-                                   file_name=f"{conv[1][:40]}.docx", use_container_width=True)
+                e1, e2 = st.columns(2)
+                e1.download_button("Markdown", export_markdown(conv[1], messages), file_name=f"{conv[1][:40]}.md",
+                                   use_container_width=True, help="Exporter en Markdown")
+                e2.download_button("Word", export_docx(conv[1], messages), file_name=f"{conv[1][:40]}.docx",
+                                   use_container_width=True, help="Exporter en Word")
             if st.button("🗑️ Supprimer", use_container_width=True):
                 supprimer_conversation(con, conv_id)
                 st.session_state.pop("conv_id", None)
                 st.rerun()
-        st.caption(f"Données enregistrées dans :\n{DOSSIER}")
 
-    projet = con.execute("SELECT id, nom, instructions FROM projets WHERE id=?", (conv[2],)).fetchone() if conv[2] else None
+    projet =con.execute("SELECT id, nom, instructions FROM projets WHERE id=?", (conv[2],)).fetchone() if conv[2] else None
 
-    # ---------------- Historique
-    if not messages:
-        st.markdown(f"### Bonjour 👋\nQue puis-je faire pour toi{' dans le projet « ' + projet[1] + ' »' if projet else ''} ?")
-    dernier_user = max((i for i, m in enumerate(messages) if m["role"] == "user"), default=None)
-    for i, m in enumerate(messages):
-        with st.chat_message(m["role"]):
-            if m["role"] == "assistant" and m["raisonnement"]:
-                with st.expander("Raisonnement du modèle"):
-                    st.markdown(m["raisonnement"])
-            st.markdown(m["affichage"] or "_(fichier joint)_")
-            for chemin in m["images"]:
-                if Path(chemin).exists():
-                    st.image(chemin, width=320)
-            if m["role"] == "assistant":
-                if m["sources"]:
-                    liens = [f"[{k}] [{s['titre']}]({s['url']})" if s.get("url") else f"[{k}] {s['titre']}"
-                             for k, s in enumerate(m["sources"], 1)]
-                    with st.expander(f"Sources ({len(liens)})"):
-                        st.markdown("  \n".join(liens))
-                c1, c2, c3, c4 = st.columns([1, 1, 1, 5])
-                with c1.popover("📋", help="Copier"):
-                    st.code(m["affichage"], language="markdown", wrap_lines=True)
-                if i == len(messages) - 1:
-                    if c2.button("🔄", help="Régénérer la réponse", key="regen"):
-                        st.session_state.action = ("regenerer", messages[dernier_user])
-                        st.rerun()
-                    if c3.button("✏️", help="Modifier ma question", key="edit"):
-                        st.session_state.edition = messages[dernier_user]
-                        st.rerun()
-                if m["modele"]:
-                    c4.caption(f"{m['modele']} — {m['raison']}")
+    # ---------------- Mise en page : la conversation, et l'aperçu à droite quand il est ouvert
+    apercu = st.session_state.get("apercu")
+    if apercu and apercu.get("conv") != conv_id:
+        fermer_apercu()
+        apercu = None
+    if apercu:
+        # Le panneau reste visible quand on fait défiler la conversation
+        st.html("<style>:has(> .st-key-zone_apercu){position:sticky;top:3.75rem;z-index:1}</style>")
+        zone_chat, zone_apercu = st.columns([3, 2], gap="medium")
+        with zone_apercu.container(key="zone_apercu"):
+            afficher_apercu(apercu)
+    else:
+        zone_chat = st.container()
+    # Hors des colonnes, pour rester fixée en bas de la page
+    saisie = st.chat_input("🔎 Pose ta question de recherche approfondie…" if profond else
+                           "Écris ton message (image, PDF, Word, Excel, PowerPoint… acceptés)",
+                           accept_file="multiple", submit_mode="stop",
+                           file_type=["png", "jpg", "jpeg", "webp"] + TYPES_DOCUMENTS)
 
-    # ---------------- Modification de la dernière question
-    if "edition" in st.session_state:
-        m = st.session_state.edition
-        with st.form("edition"):
-            nouveau = st.text_area("Modifier ta question", m["affichage"], height=120)
-            ok, annuler = st.columns(2)
-            if ok.form_submit_button("Envoyer", type="primary"):
-                st.session_state.pop("edition")
-                st.session_state.action = ("modifier", m, nouveau)
+    with zone_chat:
+        # ---------------- Historique
+        if not messages:
+            st.markdown(f"### Bonjour 👋\nQue puis-je faire pour toi{' dans le projet « ' + projet[1] + ' »' if projet else ''} ?")
+        edition = st.session_state.get("edition")
+        for i, m in enumerate(messages):
+            with st.chat_message(m["role"]):
+                if m["role"] == "user" and edition == m["id"]:
+                    formulaire_edition(m, len(messages) - i - 1)
+                    continue
+                if m["role"] == "assistant" and m["raisonnement"]:
+                    with st.expander("Raisonnement du modèle"):
+                        st.markdown(m["raisonnement"])
+                if m["role"] == "assistant":
+                    for k, etape in enumerate(m["analyse"]):
+                        if etape.get("intro"):
+                            st.markdown(etape["intro"])
+                        afficher_etape(etape, f"{m['id']}_{k}")
+                    afficher_reponse(m["affichage"] or "", m["id"])
+                else:
+                    st.markdown(m["affichage"] or "_(fichier joint)_")
+                for chemin in m["images"]:
+                    if Path(chemin).exists():
+                        st.image(chemin, width=320)
+                if m["role"] == "user":
+                    boutons_message(con, conv_id, m, i)
+                else:
+                    if m["sources"]:
+                        liens = [f"[{k}] [{s['titre']}]({s['url']})" if s.get("url") else f"[{k}] {s['titre']}"
+                                 for k, s in enumerate(m["sources"], 1)]
+                        with st.expander(f"Sources ({len(liens)})"):
+                            st.markdown("  \n".join(liens))
+                    question = next((q for q in reversed(messages[:i]) if q["role"] == "user"), None)
+                    with st.container(horizontal=True, gap="small", vertical_alignment="center"):
+                        with st.popover(":material/content_copy:", help="Copier", type="tertiary"):
+                            st.code(m["affichage"], language="markdown", wrap_lines=True)
+                        if question and st.button(":material/refresh:", help="Régénérer cette réponse "
+                                                  "(l'actuelle reste consultable avec les flèches ‹ ›)",
+                                                  key=f"regen_{m['id']}", type="tertiary"):
+                            st.session_state.action = ("regenerer", question)
+                            st.rerun()
+                        if m["modele"]:
+                            st.caption(f"{m['modele']} — {m['raison']}")
+
+        # ---------------- Actions en attente (régénérer / modifier)
+        action = st.session_state.pop("action", None)
+        if action:
+            m = action[1]
+            position = next((k for k, q in enumerate(messages) if q["id"] == m["id"]), None)
+            if position is None:  # message disparu entre-temps (autre onglet…)
                 st.rerun()
-            if annuler.form_submit_button("Annuler"):
-                st.session_state.pop("edition")
-                st.rerun()
+            nouvelle_version(con, conv_id, position)  # l'ancienne suite reste consultable
+            fermer_apercu()
+            historique = charger_messages(con, conv_id)
+            if action[0] == "regenerer":
+                contenu, affichage, texte = m["contenu"].replace("\n[image jointe]", ""), m["affichage"], m["affichage"]
+            else:
+                ancien_txt = m["affichage"]
+                texte = affichage = action[2]
+                contenu = m["contenu"].replace("\n[image jointe]", "").replace(ancien_txt, action[2], 1) \
+                    if ancien_txt and ancien_txt in m["contenu"] else action[2]
+            # Une régénération doit proposer autre chose : un peu plus de variété. Une recherche approfondie
+            # régénérée (ou dont on modifie la question) est refaite en recherche approfondie.
+            ancienne = messages[position + 1] if position + 1 < len(messages) else {}
+            refaire_profond = "recherche approfondie" in (ancienne.get("raison") or "")
+            traiter(con, client, cat, conv_id, projet, choix_modele, web, texte, contenu, m["images"], affichage, historique,
+                    m["donnees"], temperature=0.9 if action[0] == "regenerer" else 0.4, style=style,
+                    profond=refaire_profond)
+            st.rerun()
 
-    # ---------------- Actions en attente (régénérer / modifier)
-    action = st.session_state.pop("action", None)
-    if action:
-        m = action[1]
-        supprimer_messages_depuis(con, m["id"])
-        historique = charger_messages(con, conv_id)
-        if action[0] == "regenerer":
-            contenu, affichage, texte = m["contenu"].replace("\n[image jointe]", ""), m["affichage"], m["affichage"]
-        else:
-            ancien_txt = m["affichage"]
-            texte = affichage = action[2]
-            contenu = m["contenu"].replace("\n[image jointe]", "").replace(ancien_txt, action[2], 1) \
-                if ancien_txt and ancien_txt in m["contenu"] else action[2]
-        traiter(con, client, cat, conv_id, projet, choix_modele, web, texte, contenu, m["images"], affichage, historique)
-        st.rerun()
+        # ---------------- Saisie (texte, fichiers, dictée)
+        audio = st.audio_input("🎤 Dicter un message", label_visibility="collapsed")
 
-    # ---------------- Saisie (texte, fichiers, dictée)
-    audio = st.audio_input("🎤 Dicter un message", label_visibility="collapsed")
-    saisie = st.chat_input("Écris ton message (image, PDF, Word… acceptés)",
-                           accept_file="multiple",
-                           file_type=["png", "jpg", "jpeg", "webp", "pdf", "txt", "md", "csv", "docx"])
+        texte, fichiers = None, []
+        if audio is not None:
+            empreinte = hashlib.md5(audio.getvalue()).hexdigest()
+            if st.session_state.get("audio_traite") != empreinte:
+                st.session_state.audio_traite = empreinte
+                try:
+                    with st.spinner("Transcription…"):
+                        texte = transcrire(client, cat, audio)
+                except Exception as e:
+                    st.error(f"Dictée impossible : {e}")
+        if saisie:
+            texte, fichiers = saisie.text or "", list(saisie.files or [])
 
-    texte, fichiers = None, []
-    if audio is not None:
-        empreinte = hashlib.md5(audio.getvalue()).hexdigest()
-        if st.session_state.get("audio_traite") != empreinte:
-            st.session_state.audio_traite = empreinte
-            try:
-                with st.spinner("Transcription…"):
-                    texte = transcrire(client, cat, audio)
-            except Exception as e:
-                st.error(f"Dictée impossible : {e}")
-    if saisie:
-        texte, fichiers = saisie.text or "", list(saisie.files or [])
-
-    if texte is not None and (texte.strip() or fichiers):
-        st.session_state.pop("edition", None)
-        contenu, images, affichage = preparer(client, cat, texte, fichiers)
-        traiter(con, client, cat, conv_id, projet, choix_modele, web, texte, contenu, images, affichage, messages)
-        st.rerun()
+        if texte is not None and (texte.strip() or fichiers):
+            st.session_state.pop("edition", None)
+            contenu, images, affichage, donnees = preparer(client, cat, texte, fichiers)
+            if profond:
+                st.session_state.couper_profond = True  # même si la recherche est arrêtée avec Stop
+            traiter(con, client, cat, conv_id, projet, choix_modele, web, texte, contenu, images, affichage, messages,
+                    donnees, style=style, profond=profond)
+            st.rerun()
 
 
 if __name__ == "__main__":

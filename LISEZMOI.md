@@ -35,17 +35,25 @@ Si tu avais déjà utilisé la version 1, tes conversations sont reprises automa
 | Fonction | Où | Comment |
 |---|---|---|
 | Choix du modèle | Barre latérale, « Modèle » | « Automatique » ou un modèle précis |
-| Mémoire | « 🧠 Mémoire et consignes » | Profil et consignes ajoutés à chaque conversation. Écrire « souviens-toi que… » dans le chat l'ajoute aussi au profil |
+| Style de réponse | Barre latérale, « Style » | Normal, Concis (120 mots au plus), Détaillé, Formel (registre administratif), Pédagogique. Le bouton à droite crée tes propres styles (✨), à partir de consignes ou d'un exemple de texte dont l'IA déduit la manière d'écrire. Le style choisi est retenu et indiqué sous chaque réponse ; il ne raccourcit pas les fichiers ou aperçus demandés |
+| Mémoire | Bouton « 🧠 Mémoire » | Ce que l'assistant sait de toi et tes consignes, ajoutés à chaque conversation. **Mémoire automatique** (activée par défaut, interrupteur dans la même fenêtre) : après chaque message, l'assistant retient les faits durables que tu donnes sur toi (métier, projets, préférences…) et corrige ceux qui changent ; une notification « 🧠 Mémoire : … » l'indique. Rien n'est retenu des documents, du web, ni les données sensibles ; jamais de mot de passe. « Souviens-toi que… » et « oublie que… » marchent aussi |
 | Projets | « Nouveau projet », puis « Gérer le projet » | Consignes propres au projet + documents (PDF, Word, texte). Les passages utiles sont retrouvés à chaque question et cités |
 | Recherche web | Interrupteur « Recherche web » (activé par défaut) | Interroge DuckDuckGo, lit les premières pages et cite les sources |
-| Résumé des conversations | « Cette conversation » → « 📝 Résumé » | Mis à jour en arrière-plan tous les 10 messages, dans un fichier Markdown par conversation. Quand une conversation dépasse la capacité du modèle, les plus anciens messages sont remplacés par ce résumé |
+| Recherche approfondie | Interrupteur « Recherche approfondie », puis pose ta question | L'IA fait un plan en 4 à 6 axes, lance une douzaine de recherches, lit une vingtaine de pages, prend des notes sur chacune, complète par un second tour de recherches ciblées, puis rédige un rapport sourcé (synthèse, sections, tableaux, points de vigilance). Compter 2 à 4 minutes. Le déroulé est visible sous « Raisonnement du modèle ». L'interrupteur se coupe après chaque recherche ; 🔄 refait une recherche approfondie |
+| Résumé des conversations | Bouton « ⚙️ Gérer » → « 📝 Résumé » | Mis à jour en arrière-plan tous les 10 messages, dans un fichier Markdown par conversation. Quand une conversation dépasse la capacité du modèle, les plus anciens messages sont remplacés par ce résumé |
+| Lire un lien | Colle une adresse (page web ou PDF) dans ton message | Jusqu'à 5 liens par message. Le contenu est gardé avec ta question pour les messages suivants. Certains sites (Légifrance…) bloquent la lecture automatique : l'assistant le signale |
 | Recherche dans l'historique | « 🔍 Rechercher » | Cherche dans les titres et les messages de toutes les conversations |
-| Régénérer / modifier | Boutons 🔄 et ✏️ sous la dernière réponse | — |
+| Analyse de données | Joins un CSV ou un tableur, puis pose ta question (totaux, moyennes, graphiques…) | L'assistant écrit du Python, exécuté sur ton PC dans un processus isolé (60 s maximum, pas d'internet, aucun accès à tes autres fichiers). Le code et sa sortie sont visibles sous « Analyse : code exécuté » ; graphiques et fichiers produits s'affichent dans la réponse |
+| Créer un fichier | Demande-le dans le chat (« fais-moi un Excel… », « une présentation PowerPoint… ») | Word, Excel (avec formules) ou PowerPoint, affiché sous la réponse avec un bouton « Télécharger » ; « Ouvrir » montre son contenu à côté du chat |
+| Aperçu à côté du chat | Demande une page, un petit outil interactif, une illustration ou un schéma (« fais un schéma du processus… », « crée un calculateur… ») | La page HTML, l'image SVG ou le schéma Mermaid s'ouvre dans un panneau à droite, qui reste visible quand tu fais défiler la conversation. Onglets « Aperçu » et « Code », boutons Télécharger et Fermer ; « Ouvrir » sur une ancienne réponse la réaffiche. Pour modifier, demande-le simplement (« ajoute une étape… ») |
+| Arrêter une réponse | Bouton d'envoi de la zone de saisie, qui devient « Stop » pendant la réponse | Le début de réponse est gardé, marqué « réponse interrompue » ; 🔄 la relance |
+| Modifier un message | Bouton ✏️ sous n'importe lequel de tes messages | Le message devient modifiable sur place ; « Envoyer » relance la conversation à partir de là. Rien n'est perdu : l'ancienne suite reste consultable avec les flèches ‹ 1 / 2 › sous le message |
+| Régénérer une réponse | Bouton 🔄 sous n'importe quelle réponse | Nouvelle réponse un peu plus variée ; l'ancienne reste consultable avec les flèches ‹ › sous ta question |
 | Copier une réponse | Bouton 📋 | Ouvre le texte avec un bouton de copie |
 | Raisonnement | « Raisonnement du modèle » au-dessus de la réponse | Visible seulement si le modèle le transmet (DeepSeek, en principe) |
 | Dictée | Micro au-dessus de la zone de saisie | Transcrit puis envoie le message |
-| Export | « Cette conversation » | Markdown ou Word |
-| Images et documents | Trombone de la zone de saisie | Images, PDF (y compris scannés), Word, texte, CSV |
+| Export | Bouton « ⚙️ Gérer » | Markdown ou Word |
+| Images et documents | Trombone de la zone de saisie | Images, PDF (y compris scannés), Word, texte, CSV, Excel (.xlsx, .xlsm, .xls), PowerPoint (.pptx), LibreOffice (.odt, .ods, .odp). Pour un tableur, environ 60 000 caractères sont transmis (plusieurs milliers de lignes) ; au-delà, le modèle est prévenu que la suite manque |
 
 ## Choix automatique du modèle
 
@@ -66,4 +74,5 @@ Pour changer les règles, modifie le dictionnaire `MODELES` et la fonction `rout
 ## Confidentialité
 
 - Conversations, images, documents indexés, mémoire et résumés (`resumes/`) : dans `~/.albert_chat/` (copie ce dossier pour tout sauvegarder).
-- Messages envoyés : uniquement à Albert API (serveurs de l'État), sauf si la recherche web est activée. Dans ce cas, une requête courte part vers DuckDuckGo et les pages trouvées sont téléchargées.
+- Messages envoyés : uniquement à Albert API (serveurs de l'État), sauf si la recherche web est activée ou qu'une recherche approfondie est lancée. Dans ce cas, une requête courte part vers DuckDuckGo et les pages trouvées sont téléchargées.
+- Aperçus : les schémas Mermaid et les bibliothèques des pages (Chart.js…) sont téléchargés depuis cdn.jsdelivr.net ; le contenu du schéma n'y est pas envoyé. Les pages affichées sont isolées de l'application et ne peuvent rien envoyer sur internet.
