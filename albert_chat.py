@@ -976,6 +976,24 @@ def _normaliser(texte):
     return " ".join(re.findall(r"\w+", connecteurs.sans_accents(texte)))
 
 
+def dans_fichier(element, texte_fichier, seuil=0.75):
+    """Vrai si une même ligne du fichier de mémoire (avec le titre de sa section) contient déjà presque tous
+    les mots importants de l'élément : c'est alors la même information, pas une nouvelle."""
+    if not texte_fichier:
+        return False
+    mots = {m for m in _normaliser(element).split() if len(m) >= 4 or m.isdigit()}
+    if len(mots) < 3:
+        return False
+    titre = ""
+    for ligne in texte_fichier.splitlines():
+        if ligne.lstrip().startswith("#"):
+            titre = ligne
+            continue
+        if ligne.strip() and len(mots & set(_normaliser(titre + " " + ligne).split())) / len(mots) >= seuil:
+            return True
+    return False
+
+
 def deja_connu(element, existants):
     """Vrai si l'élément dit la même chose qu'un élément existant, même formulé un peu autrement."""
     import difflib
@@ -992,12 +1010,15 @@ def deja_connu(element, existants):
     return False
 
 
-def analyser_memoire(client, cat, texte, reponse, profil, explicite=False):
+def analyser_memoire(client, cat, texte, reponse, profil, explicite=False, deja_ailleurs=""):
     """Demande au modèle ce qu'il faut changer dans la mémoire après cet échange.
+    `deja_ailleurs` : fichier de mémoire de l'utilisateur (à ne pas recopier).
     Renvoie (nouvelle liste d'éléments, liste des changements lisibles)."""
     elements = elements_memoire(profil)
     memoire = "\n".join(f"{i}. {e}" for i, e in enumerate(elements, 1)) or "(vide)"
-    demande = (f"Mémoire actuelle :\n{memoire}\n\nMessage de l'utilisateur :\n{texte[:4000]}\n\n"
+    ailleurs = (f"Déjà connu par ailleurs (fichier de mémoire de l'utilisateur : ne recopie rien de ce qui y figure, "
+                f"n'ajoute que du nouveau) :\n{deja_ailleurs[:12000]}\n\n" if deja_ailleurs.strip() else "")
+    demande = (f"{ailleurs}Mémoire actuelle :\n{memoire}\n\nMessage de l'utilisateur :\n{texte[:4000]}\n\n"
                f"Réponse de l'assistant (contexte seulement, n'en retiens rien) :\n{(reponse or '')[:1500]}")
     if explicite:
         demande += "\n\nL'utilisateur demande explicitement de retenir ou d'oublier quelque chose : fais-le."
@@ -1040,7 +1061,8 @@ def analyser_memoire(client, cat, texte, reponse, profil, explicite=False):
     nouveaux = [e for i, e in enumerate(nouveaux) if i not in supprimes]
     for txt in ordres.get("ajouter") or []:
         txt = str(txt).strip()
-        if txt and not deja_connu(txt, nouveaux) and (explicite or len(nouveaux) < MAX_SOUVENIRS):
+        if (txt and not deja_connu(txt, nouveaux) and not dans_fichier(txt, deja_ailleurs)
+                and (explicite or len(nouveaux) < MAX_SOUVENIRS)):
             nouveaux.append(txt)
             changements.append(txt)
     return nouveaux, changements
@@ -1152,7 +1174,8 @@ def extraire_souvenirs_importes(client, cat, sources, profil, consignes, etape=l
 
 def mettre_a_jour_memoire(con, client, cat, texte, reponse, explicite=False):
     """Met à jour le profil enregistré ; renvoie les changements (liste vide si rien n'a changé)."""
-    nouveaux, changements = analyser_memoire(client, cat, texte, reponse, reglage(con, "profil"), explicite)
+    nouveaux, changements = analyser_memoire(client, cat, texte, reponse, reglage(con, "profil"), explicite,
+                                             fichier_memoire(con)[0])
     if changements:
         set_reglage(con, "profil", "\n".join(f"- {e}" for e in nouveaux))
     return changements
@@ -1208,13 +1231,48 @@ def decrire_style(client, cat, exemple):
     return (r.choices[0].message.content or "").strip()
 
 
+MAX_CARS_FICHIER_MEMOIRE = 40000
+
+
+def fichier_memoire(con):
+    """Contenu du fichier de mémoire choisi par l'utilisateur (relu à chaque question) : (texte, chemin)."""
+    chemin = reglage(con, "fichier_memoire", "").strip().strip('"')
+    if not chemin:
+        return "", ""
+    try:
+        return Path(chemin).read_text(encoding="utf-8", errors="replace")[:MAX_CARS_FICHIER_MEMOIRE], chemin
+    except OSError:
+        return "", chemin
+
+
+def section_fichier_memoire(con):
+    texte, chemin = fichier_memoire(con)
+    if not texte.strip():
+        return ""
+    return (f"Mémoire détaillée rédigée par l'utilisateur (fichier « {Path(chemin).name} ») : ce sont des "
+            "informations de référence sur lui, à utiliser quand c'est pertinent (ne les récite pas sans raison) ; "
+            "respecte les préférences de travail qu'il y indique.\n" + texte)
+
+
 def prompt_systeme(con, projet, style=None):
     morceaux = [SYSTEM_PROMPT, f"Date du jour : {JOURS[dt.date.today().weekday()]} {dt.date.today().strftime('%d/%m/%Y')}.", CONSIGNES_FICHIERS,
                 CONSIGNES_APERCU]
     profil = reglage(con, "profil").strip()
     consignes = reglage(con, "consignes").strip()
+    morceaux.append(
+        "Tu as une mémoire durable sur l'utilisateur, partagée entre toutes ses conversations : la section « Ce que "
+        "tu sais de l'utilisateur » ci-dessous. Elle se complète automatiquement quand il parle de lui, ou quand il "
+        "écrit « souviens-toi que… », et il peut la consulter et la modifier avec le bouton « 🧠 Mémoire » (où il "
+        "peut aussi importer ce que Claude sait de lui). Si on te demande ce que tu sais de lui, appuie-toi sur cette "
+        "mémoire et sur la conversation. Ne dis jamais que tu ne retiens rien d'une conversation à l'autre.")
+    detail = section_fichier_memoire(con)
     if profil:
         morceaux.append("Ce que tu sais de l'utilisateur (à utiliser seulement quand c'est pertinent) :\n" + profil)
+    elif not detail:
+        morceaux.append("Ce que tu sais de l'utilisateur : rien pour l'instant (mémoire vide). Si on te le demande, "
+                        "dis-le simplement, sans inventer d'exemple.")
+    if detail:
+        morceaux.append(detail)
     if consignes:
         morceaux.append("Consignes permanentes de l'utilisateur :\n" + consignes)
     if projet and (projet[2] or "").strip():
@@ -1384,18 +1442,75 @@ def resumer_en_arriere_plan(client, cat, conv_id, titre, messages):
 # ---------------------------------------------------------------------------
 # Génération (flux + raisonnement)
 # ---------------------------------------------------------------------------
-def generer(client, modele, messages, partiel, arret=None, temperature=0.4):
+DELAI_PREMIER_MOT = 8           # secondes d'attente du modèle avant de basculer sur un modèle plus rapide
+_FIN = object()
+
+
+def _lire_flux(ouvrir, etat, file):
+    """Ouvre puis lit le flux dans un fil à part : on peut ainsi limiter l'attente du premier mot
+    (l'ouverture elle-même attend souvent que le modèle ait commencé)."""
+    try:
+        flux = ouvrir()
+        etat["flux"] = flux
+        if etat["abandon"]:
+            flux.close()
+            return
+        for morceau in flux:
+            file.put(morceau)
+        file.put(_FIN)
+    except Exception as e:
+        file.put(e)
+
+
+def generer(client, modele, messages, partiel, arret=None, temperature=0.4, bascule=None):
     """Affiche la réponse au fil de l'eau. `partiel` reçoit le texte déjà écrit, pour le garder
     si l'utilisateur clique sur Stop (Streamlit interrompt alors le script à l'affichage suivant).
     Avec `arret` (expression régulière), la génération s'arrête dès qu'un bloc correspondant est complet :
-    seul le texte qui le précède reste affiché."""
+    seul le texte qui le précède reste affiché.
+    Avec `bascule` (nom d'un modèle), si rien n'arrive dans les DELAI_PREMIER_MOT secondes, la demande est
+    abandonnée et refaite avec ce modèle ; partiel["bascule"] indique alors le modèle utilisé."""
+    import queue
+    import threading
     zone_raison = st.empty()
     zone_texte = st.empty()
     texte, raison, exp_zone = "", "", None
     partiel.update(texte="", raison="")
-    flux = client.chat.completions.create(model=modele, messages=messages, stream=True, temperature=temperature)
+    debut = time.monotonic()
+    file, etat_flux = queue.Queue(), {"flux": None, "abandon": False}
+    threading.Thread(target=_lire_flux, daemon=True, args=(
+        lambda: client.chat.completions.create(model=modele, messages=messages, stream=True, temperature=temperature),
+        etat_flux, file)).start()
+
+    def fermer():
+        etat_flux["abandon"] = True
+        if etat_flux["flux"] is not None:
+            try:
+                etat_flux["flux"].close()
+            except Exception:
+                pass
+
+    def morceaux():
+        premier = True
+        while True:
+            try:
+                attente = max(0.1, DELAI_PREMIER_MOT - (time.monotonic() - debut)) if premier and bascule else 300
+                m = file.get(timeout=attente)
+            except queue.Empty:
+                if premier and bascule:
+                    raise TimeoutError
+                raise TimeoutError(f"{modele} ne répond plus depuis 5 minutes")
+            if m is _FIN:
+                return
+            if isinstance(m, Exception):
+                raise m
+            if premier and m.choices:  # le premier morceau est souvent vide : on attend un vrai mot
+                d = m.choices[0].delta
+                if d.content or getattr(d, "reasoning_content", None) or getattr(d, "reasoning", None):
+                    premier = False
+            yield m
+
     try:
-        for morceau in flux:
+        for morceau in morceaux():
             if not morceau.choices:
                 continue
             d = morceau.choices[0].delta
@@ -1414,8 +1529,16 @@ def generer(client, modele, messages, partiel, arret=None, temperature=0.4):
                     zone_texte.markdown(texte_en_cours(texte[:bloc.start()]))
                     return texte, raison
                 zone_texte.markdown(texte_en_cours(texte) + "▌")
+    except TimeoutError:
+        if not bascule or texte or raison:
+            raise
+        fermer()
+        zone_raison.caption(f":material/bolt: {modele} ne répond pas après {DELAI_PREMIER_MOT} s : "
+                            f"bascule sur {bascule}, plus rapide.")
+        partiel["bascule"] = bascule
+        return generer(client, bascule, messages, partiel, arret, temperature)
     finally:
-        flux.close()  # arrête aussi la génération côté serveur (interruption ou bloc terminé)
+        fermer()  # arrête aussi la génération côté serveur (interruption ou bloc terminé)
     zone_texte.markdown(texte_en_cours(texte))
     return texte, raison
 
@@ -2167,10 +2290,25 @@ def fenetre_memoire(con):
                                                   "- Préfère des réponses courtes.")
     consignes = st.text_area("Consignes permanentes", reglage(con, "consignes"), height=120,
                              placeholder="Ex. : Réponds de façon concise, sans listes inutiles.")
+    chemin_fichier = st.text_input(
+        "Fichier de mémoire (facultatif)", reglage(con, "fichier_memoire", ""),
+        placeholder=r"C:\…\MemoireClaude.md",
+        help="Un fichier texte ou Markdown où tu décris ce que l'assistant doit savoir de toi. Il est relu à chaque "
+             "question : modifie-le quand tu veux, sans rien réimporter. Son contenu est transmis à Albert API.")
+    if chemin_fichier.strip():
+        p = Path(chemin_fichier.strip().strip('"'))
+        if p.is_file():
+            st.caption(f":material/check_circle: {p.name} — {len(p.read_text(encoding='utf-8', errors='replace'))} "
+                       f"caractères, modifié le {dt.datetime.fromtimestamp(p.stat().st_mtime):%d/%m/%Y à %H:%M}"
+                       + (f" (seuls les {MAX_CARS_FICHIER_MEMOIRE} premiers sont utilisés)"
+                          if p.stat().st_size > MAX_CARS_FICHIER_MEMOIRE else ""))
+        else:
+            st.caption(":material/error: Fichier introuvable.")
     if st.button("Enregistrer", type="primary"):
         set_reglage(con, "profil", profil)
         set_reglage(con, "consignes", consignes)
         set_reglage(con, "memoire_auto", "1" if auto else "0")
+        set_reglage(con, "fichier_memoire", chemin_fichier.strip().strip('"'))
         st.rerun()
 
     # ---------------- Import de la mémoire de Claude
@@ -2540,6 +2678,8 @@ def prompt_code(con, racine, auto, style=None):
     profil, consignes = reglage(con, "profil").strip(), reglage(con, "consignes").strip()
     if profil:
         morceaux.append("Ce que tu sais de l'utilisateur :\n" + profil)
+    if detail := section_fichier_memoire(con):
+        morceaux.append(detail)
     if consignes:
         morceaux.append("Consignes permanentes de l'utilisateur :\n" + consignes)
     if style and style.get("consignes"):
@@ -3007,9 +3147,24 @@ def traiter(con, client, cat, conv_id, projet, choix_modele, web, texte, contenu
                     ajouter_toast(" ".join(notes))
                 statut.update(label=f"{modele} — {raison}", state="complete")
                 arret = BLOC_ANALYSE if donnees_conv else None
+                # Bascule automatique vers un modèle plus rapide si le modèle choisi tarde à répondre
+                # (seulement en mode « Automatique », sans image, et si la conversation tient dans le modèle rapide)
+                rapide = modele_ok(MODELES["secours"], cat)
+                bascule = rapide if (choix_modele == "Automatique" and rapide != modele and not images
+                                     and sum(tokens(m["content"]) for m in messages) <= capacite(rapide)) else None
                 for tour in range(MAX_TOURS_ANALYSE + 1):
                     try:
-                        reponse, raisonnement = generer(client, modele, messages, etat, arret, temperature)
+                        reponse, raisonnement = generer(client, modele, messages, etat, arret, temperature, bascule)
+                        if etat.pop("bascule", None):
+                            modele, raison = rapide, raison + " · bascule (modèle trop lent à répondre)"
+                            etat.update(modele=modele, motif=raison)
+                            bascule = None
+                        if not reponse.strip() and not images:
+                            # Le modèle a fini sans rien écrire (cela arrive) : on redemande au modèle rapide
+                            st.caption(f":material/refresh: {modele} n'a rien répondu : nouvel essai avec {rapide}.")
+                            modele, raison = rapide, raison + " · nouvel essai (réponse vide)"
+                            etat.update(modele=modele, motif=raison)
+                            reponse, raisonnement = generer(client, modele, messages, etat, arret, temperature)
                     except Exception as e:
                         secours = modele_ok(MODELES["secours"], cat)
                         st.warning(f"Erreur avec {modele} ({e}). Nouvel essai avec {secours}.")

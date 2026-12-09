@@ -5,3 +5,6 @@ build/
 dist/
 *.spec
 AlbertChat.exe
+
+# Mémoire personnelle (données privées, jamais dans git)
+MemoireClaude.md

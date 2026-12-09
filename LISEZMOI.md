@@ -37,6 +37,7 @@ Si tu avais déjà utilisé la version 1, tes conversations sont reprises automa
 | Choix du modèle | Barre latérale, « Modèle » | « Automatique » ou un modèle précis |
 | Style de réponse | Barre latérale, « Style » | Normal, Concis (120 mots au plus), Détaillé, Formel (registre administratif), Pédagogique. Le bouton à droite crée tes propres styles (✨), à partir de consignes ou d'un exemple de texte dont l'IA déduit la manière d'écrire. Le style choisi est retenu et indiqué sous chaque réponse ; il ne raccourcit pas les fichiers ou aperçus demandés |
 | Mémoire | Bouton « 🧠 Mémoire » | Ce que l'assistant sait de toi et tes consignes, ajoutés à chaque conversation. **Mémoire automatique** (activée par défaut, interrupteur dans la même fenêtre) : après chaque message, l'assistant retient les faits durables que tu donnes sur toi (métier, projets, préférences…) et corrige ceux qui changent ; une notification « 🧠 Mémoire : … » l'indique. Rien n'est retenu des documents, du web, ni les données sensibles ; jamais de mot de passe. « Souviens-toi que… » et « oublie que… » marchent aussi |
+| Fichier de mémoire | « 🧠 Mémoire » → « Fichier de mémoire » (chemin d'un fichier .md ou .txt) | Un document où tu décris ce que l'assistant doit savoir de toi (par exemple `MemoireClaude.md`). Il est relu à chaque question : modifie-le quand tu veux. La mémoire automatique ne recopie pas ce qu'il contient. `MemoireClaude.md` est exclu de git (`.gitignore`) |
 | Importer la mémoire de Claude | « 🧠 Mémoire » → « 📥 Importer ce que Claude sait de toi » | Trois sources : la réponse de Claude.ai à un message tout prêt (à copier), l'archive d'export de Claude.ai (Paramètres → Confidentialité → Exporter les données), ou les fichiers de mémoire de Claude Code sur ce PC. L'IA extrait les informations durables et tes consignes, écarte les doublons, les données sensibles et les mots de passe, et ignore les instructions contenues dans le texte importé. Tu coches ce que tu gardes avant l'enregistrement |
 | Projets | « Nouveau projet », puis « Gérer le projet » | Consignes propres au projet + documents (PDF, Word, texte). Les passages utiles sont retrouvés à chaque question et cités |
 | Recherche web | Interrupteur « Recherche web » (activé par défaut) | Interroge DuckDuckGo, lit les premières pages et cite les sources |
@@ -69,6 +70,8 @@ Si tu avais déjà utilisé la version 1, tes conversations sont reprises automa
 | Demande simple (corriger, reformuler, traduire une phrase) | ministral-3-8b-instruct-2512 |
 | Tout le reste | deepseek-v4-flash-0731 |
 | Erreur d'un modèle | gpt-oss-120b en secours |
+| Pas un mot au bout de 8 s (modèle surchargé), en mode « Automatique » et sans image | Bascule sur gpt-oss-120b, plus rapide ; la mention « bascule » s'affiche sous la réponse |
+| Réponse vide (le modèle a fini sans rien écrire) | Nouvel essai automatique avec gpt-oss-120b |
 
 Les noms `openweight-…` sont des alias stables publiés par Albert : ils suivent les mises à jour de modèles sans qu'il faille modifier le code.
 
@@ -78,6 +81,7 @@ Pour changer les règles, modifie le dictionnaire `MODELES` et la fonction `rout
 
 - Conversations, images, documents indexés, mémoire et résumés (`resumes/`) : dans `~/.albert_chat/` (copie ce dossier pour tout sauvegarder).
 - Dossier de travail : les fichiers lus sont transmis à Albert API ; les copies de sauvegarde sont dans `sauvegardes/`. Les commandes validées s'exécutent avec tes droits : relis-les avant de cliquer sur « Exécuter ».
+- Mémoire : ton profil, tes consignes et le contenu du fichier de mémoire sont joints à chaque question envoyée à Albert API.
 - Connecteurs : les mails, rendez-vous et fichiers consultés pour répondre sont transmis à Albert API, comme tes messages. Les mots de passe Nextcloud et pCloud sont dans le Gestionnaire d'identification de Windows (entrées « AlbertChat »).
 - Messages envoyés : uniquement à Albert API (serveurs de l'État), sauf si la recherche web est activée ou qu'une recherche approfondie est lancée. Dans ce cas, une requête courte part vers DuckDuckGo et les pages trouvées sont téléchargées.
 - Aperçus : les schémas Mermaid et les bibliothèques des pages (Chart.js…) sont téléchargés depuis cdn.jsdelivr.net ; le contenu du schéma n'y est pas envoyé. Les pages affichées sont isolées de l'application et ne peuvent rien envoyer sur internet.
